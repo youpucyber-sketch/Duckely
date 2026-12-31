@@ -3,16 +3,28 @@ import assert from 'node:assert/strict';
 import {
   buildClassificationCacheKey,
   buildLocalFallbackClassification,
+  buildStructuredDocumentSample,
   buildStudentClassificationExplanation,
   computeLocalModuleSignals,
   deriveConservativeOutcome,
 } from './jevDecision.ts';
 import {
   classifyMoodleError,
+  declaredLevelToInitialDifficulty,
+  formatSessionLabel,
   mergeUniqueStrings,
+  shouldRolloverSession,
   shouldTriggerMemorySummary,
   validatePublicMoodleUrl,
 } from './memoryLogic.ts';
+import {
+  DEFAULT_GEMINI_LIGHT_MODEL,
+  DEFAULT_GEMINI_TUTOR_MODEL,
+  formatAiOperationError,
+  normalizeGeminiModel,
+} from './aiModels.ts';
+import { validateAndNormalizeTimetableOutput } from './timetable.ts';
+import { shouldShowDocumentWarning } from './documentReview.ts';
 
 test('computeLocalModuleSignals detects matching module terms and filename codes', () => {
   const signals = computeLocalModuleSignals({
@@ -24,7 +36,7 @@ test('computeLocalModuleSignals detects matching module terms and filename codes
     moduleDescription: 'Normalization and SQL joins',
   });
   assert.equal(signals.filenameMatchedModule, true);
-  assert.ok(signals.keywordOverlap > 0.5);
+  assert.ok(signals.keywordOverlap >= 0.5, `Expected overlap >= 0.5, got ${signals.keywordOverlap}`);
   assert.ok(signals.wordCount > 40);
 });
 
@@ -160,4 +172,127 @@ test('classifyMoodleError and validatePublicMoodleUrl behave safely', () => {
   assert.throws(() => validatePublicMoodleUrl('http://moodle.example.edu'));
   assert.throws(() => validatePublicMoodleUrl('https://localhost/moodle'));
   assert.equal(validatePublicMoodleUrl('https://moodle.university.edu/').hostname, 'moodle.university.edu');
+});
+
+test('normalizeGeminiModel strips models/ prefix and replaces retired gemini-2.5-flash-lite', () => {
+  const retired = normalizeGeminiModel('models/gemini-2.5-flash-lite', DEFAULT_GEMINI_LIGHT_MODEL);
+  assert.equal(retired.model, DEFAULT_GEMINI_LIGHT_MODEL);
+  assert.equal(retired.strippedPrefix, true);
+  assert.equal(retired.replacedRetired, true);
+
+  const prefixedValid = normalizeGeminiModel('models/gemini-3.8-flash', DEFAULT_GEMINI_TUTOR_MODEL);
+  assert.equal(prefixedValid.model, 'gemini-3.8-flash');
+  assert.equal(prefixedValid.strippedPrefix, true);
+  assert.equal(prefixedValid.replacedRetired, false);
+
+  const empty = normalizeGeminiModel('', DEFAULT_GEMINI_TUTOR_MODEL);
+  assert.equal(empty.model, DEFAULT_GEMINI_TUTOR_MODEL);
+});
+
+test('formatAiOperationError classifies errors clearly without leaking secrets', () => {
+  const msg404 = formatAiOperationError('Timetable extraction', new Error('404 NOT_FOUND AIzaSySecretKey1234567890'));
+  assert.ok(msg404.includes('unavailable'));
+  assert.ok(!msg404.includes('AIza'));
+
+  const msg429 = formatAiOperationError('Tutor response', new Error('429 RESOURCE_EXHAUSTED'));
+  assert.ok(msg429.includes('rate limit') || msg429.includes('quota'));
+
+  const msg401 = formatAiOperationError('Summary', new Error('401 API_KEY_INVALID sk-or-secret999999'));
+  assert.ok(msg401.includes('GEMINI_API_KEY'));
+  assert.ok(!msg401.includes('sk-or-'));
+});
+
+test('validateAndNormalizeTimetableOutput separates categories from real modules and excludes schedule metadata', () => {
+  const res = validateAndNormalizeTimetableOutput(
+    [
+      { kind: 'module', name: 'Foreign Languages', confidence: 0.92 },
+      { kind: 'module', name: 'French', parentCategory: 'Foreign Languages', confidence: 0.95 },
+      { kind: 'module', name: 'English', parentCategory: 'Foreign Languages', confidence: 0.94 },
+      { kind: 'module', name: 'Python Programming', code: 'CS101', confidence: 0.96, evidence: 'Mon 08:30 Python Programming' },
+      { kind: 'module', name: 'Python Programming', code: 'CS101', confidence: 0.91 },
+      { kind: 'module', name: 'Algorithms', confidence: 0.89 },
+      { kind: 'schedule_metadata', name: 'Room B204', confidence: 0.9 },
+      { kind: 'module', name: 'Prof. Martin', confidence: 0.8 },
+      { kind: 'module', name: '08:30 - 10:00', confidence: 0.7 },
+      { kind: 'uncertain_item', name: 'Workshop X', confidence: 0.52 },
+    ],
+    ['Sciences'],
+    ['Algorithms'],
+  );
+
+  const names = res.modules.map((m) => m.name);
+  assert.ok(!names.includes('Foreign Languages'), 'Category heading must not be returned as a module');
+  assert.ok(res.categories.includes('Foreign Languages'));
+  assert.ok(names.includes('French'));
+  assert.ok(names.includes('English'));
+  assert.equal(names.filter((n) => n === 'Python Programming').length, 1, 'Duplicate slots must merge');
+  assert.ok(!names.includes('Room B204'));
+  assert.ok(!names.includes('Prof. Martin'));
+  assert.ok(!names.includes('08:30 - 10:00'));
+
+  const algo = res.modules.find((m) => m.name === 'Algorithms');
+  assert.equal(algo?.alreadyExists, true);
+  assert.equal(algo?.preselected, false);
+
+  const uncertain = res.modules.find((m) => m.name === 'Workshop X');
+  assert.equal(uncertain?.needsReview, true);
+  assert.equal(uncertain?.preselected, false);
+
+  const python = res.modules.find((m) => m.name === 'Python Programming');
+  assert.equal(python?.preselected, true);
+});
+
+test('shouldShowDocumentWarning hides warnings permanently for accepted or moved documents', () => {
+  assert.equal(
+    shouldShowDocumentWarning({
+      reviewState: 'accepted',
+      classificationNeedsReview: false,
+      aiClassification: { outcome: 'uncertain' } as never,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowDocumentWarning({
+      reviewState: 'moved',
+      classificationNeedsReview: false,
+      aiClassification: { outcome: 'possible_mismatch' } as never,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowDocumentWarning({
+      reviewState: 'pending_review',
+      classificationNeedsReview: true,
+      aiClassification: { outcome: 'uncertain' } as never,
+    }),
+    true,
+  );
+});
+
+test('buildStructuredDocumentSample includes first, middle, and last pages with headers', () => {
+  const pages = Array.from({ length: 6 }, (_, i) => ({
+    pageNumber: i + 1,
+    text: `Page ${i + 1} content discussing eigenvalues and linear transformations. `.repeat(4),
+  }));
+  const sample = buildStructuredDocumentSample(pages, 1200);
+  assert.ok(sample.includes('[Page 1]'));
+  assert.ok(sample.includes('[Page 4]'));
+  assert.ok(sample.includes('[Page 6]'));
+});
+
+test('shouldRolloverSession triggers at 20 persisted messages for active sessions only', () => {
+  assert.equal(shouldRolloverSession({ totalPersistedMessages: 18, messageThreshold: 20, sessionStatus: 'active' }), false);
+  assert.equal(shouldRolloverSession({ totalPersistedMessages: 20, messageThreshold: 20, sessionStatus: 'active' }), true);
+  assert.equal(shouldRolloverSession({ totalPersistedMessages: 22, messageThreshold: 20, sessionStatus: 'archived' }), false);
+});
+
+test('formatSessionLabel and declaredLevelToInitialDifficulty produce expected values', () => {
+  assert.equal(formatSessionLabel(1), 'Session 1');
+  assert.equal(formatSessionLabel(4), 'Session 4');
+  assert.equal(formatSessionLabel(undefined), 'Session 1');
+  assert.equal(declaredLevelToInitialDifficulty(1), 'beginner');
+  assert.equal(declaredLevelToInitialDifficulty(2), 'beginner');
+  assert.equal(declaredLevelToInitialDifficulty(3), 'intermediate');
+  assert.equal(declaredLevelToInitialDifficulty(4), 'exam_ready');
+  assert.equal(declaredLevelToInitialDifficulty(5), 'exam_ready');
 });

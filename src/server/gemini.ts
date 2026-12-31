@@ -6,9 +6,14 @@ import type {
   KeyConceptItem,
   QuizQuestion,
 } from '../db/schema.ts';
-import type { RetrievedChunkResult } from '../utils/rag.ts';
+import type { RetrievedChunkResult, RawPageContent } from '../utils/rag.ts';
 import type { DocumentType } from '../utils/classify.ts';
 import type { LearningStage } from '../utils/mastery.ts';
+import { formatAiOperationError } from '../utils/aiModels.ts';
+import {
+  validateAndNormalizeTimetableOutput,
+  type TimetableExtractionResult,
+} from '../utils/timetable.ts';
 import { AI_CONFIG } from './aiConfig.ts';
 
 const apiKey = process.env['GEMINI_API_KEY'];
@@ -146,18 +151,22 @@ export async function classifyDocumentWithAI(
 
 export async function ocrImageWithAI(base64Data: string, mimeType: string): Promise<string> {
   ensureKey();
-  const interaction = await ai.interactions.create({
-    model: AI_CONFIG.geminiLightModel,
-    input: [
-      { type: 'image', data: base64Data, mime_type: mimeType },
-      {
-        type: 'text',
-        text: 'Transcribe all visible text, headings, equations (in plain LaTeX or Unicode), and bullet points from this academic document image faithfully. Do not add explanations or invent missing text.',
-      },
-    ],
-    store: false,
-  });
-  return (interaction.output_text ?? '').trim();
+  try {
+    const interaction = await ai.interactions.create({
+      model: AI_CONFIG.geminiLightModel,
+      input: [
+        { type: 'image', data: base64Data, mime_type: mimeType },
+        {
+          type: 'text',
+          text: 'Transcribe all visible text, tables (use " | " between columns), headings, equations (in plain LaTeX or Unicode), and bullet points from this academic document image faithfully. Preserve row/column layout. Do not add explanations or invent missing text.',
+        },
+      ],
+      store: false,
+    });
+    return (interaction.output_text ?? '').trim();
+  } catch (err) {
+    throw new Error(formatAiOperationError('Image text extraction (OCR)', err), { cause: err });
+  }
 }
 
 export interface TutorTurnOutput {
@@ -183,6 +192,7 @@ export async function runTutorTurn(params: {
   retrievedChunks: RetrievedChunkResult[];
   requestHint?: boolean;
   memoryContext?: string;
+  declaredLevel?: number | null;
 }): Promise<TutorTurnOutput> {
   ensureKey();
   const {
@@ -197,6 +207,7 @@ export async function runTutorTurn(params: {
     retrievedChunks,
     requestHint,
     memoryContext,
+    declaredLevel,
   } = params;
 
   const sourcesBlock = formatSourcesForPrompt(retrievedChunks);
@@ -205,10 +216,16 @@ export async function runTutorTurn(params: {
     .map((m) => `${m.role === 'student' ? 'Student' : `Tutor (${m.stage})`}: ${m.content}`)
     .join('\n\n');
 
+  const declaredLevelNote =
+    typeof declaredLevel === 'number' && declaredLevel >= 1 && declaredLevel <= 5
+      ? `Student self-declared starting level for this module: ${declaredLevel}/5 (use only to calibrate initial tone and scaffolding; NEVER assume mastery without demonstrated student answers).`
+      : '';
+
   const systemInstruction =
     mode === 'rag_chat'
       ? `You are Duckely AI Tutor operating in Source-Grounded Q&A mode for the university module "${subjectName}".
 Respond in clear English unless the student explicitly writes in another language (preferred: ${language}).
+${declaredLevelNote}
 GROUNDING RULES (strict):
 - Answer primarily from the provided course sources [S1], [S2], ...
 - Cite sources inline using [S1], [S2] ONLY if the passage genuinely supports the statement.
@@ -217,6 +234,7 @@ GROUNDING RULES (strict):
 - Populate usedSourceIndices with 1-based integers matching ONLY the [S#] passages you relied on.`
       : `You are Duckely AI Tutor, a clear, focused university tutor for "${subjectName}" (focus concept: "${conceptName || 'general course topic'}").
 Respond in clear English unless the student explicitly writes in another language (preferred: ${language}).
+${declaredLevelNote}
 PEDAGOGICAL LOOP:
 DIAGNOSE -> EXPLAIN -> DEMONSTRATE -> QUESTION -> EVALUATE -> ADAPT -> PRACTICE -> VALIDATE.
 Current stage: ${currentStage}. Current difficulty: ${difficulty}.
@@ -534,42 +552,84 @@ export async function generateStructuredStudyNotes(params: {
   };
 }
 
-export async function extractModulesFromTimetable(text: string): Promise<Array<{ name: string; code: string; description: string }>> {
+export async function extractModulesFromTimetable(
+  pagesOrText: RawPageContent[] | string,
+  existingModuleNames: string[] = [],
+): Promise<TimetableExtractionResult> {
   ensureKey();
-  const interaction = await ai.interactions.create({
-    model: AI_CONFIG.geminiLightModel,
-    system_instruction:
-      'Extract university modules/courses literally present in this student timetable or syllabus. NEVER invent modules, codes, or professors not present in the text. Return an empty array if no clear courses are found.',
-    input: `TIMETABLE TEXT:\n${text.slice(0, 8000)}`,
-    store: false,
-    response_format: {
-      type: 'text',
-      mime_type: 'application/json',
-      schema: {
-        type: 'array',
-        items: {
+
+  const structuredText = Array.isArray(pagesOrText)
+    ? pagesOrText
+        .filter((p) => p.text.trim())
+        .map((p) => `--- Page ${p.pageNumber} ---\n${p.text.trim()}`)
+        .join('\n\n')
+        .slice(0, 14000)
+    : pagesOrText.slice(0, 14000);
+
+  try {
+    const interaction = await ai.interactions.create({
+      model: AI_CONFIG.geminiLightModel,
+      system_instruction: `You are an academic timetable structure analyzer for a university learning platform.
+Your job is to distinguish ACTUAL TEACHABLE MODULES/SUBJECTS from broad academic CATEGORIES and TIMETABLE METADATA.
+
+STRICT CLASSIFICATION RULES:
+1. "module": An individual university subject/course a student actually studies and takes exams in (examples: "French", "English", "Python Programming", "Object-Oriented Programming", "Probability", "Thermodynamics").
+2. "category": A broad grouping heading, teaching unit (UE), or department banner that contains multiple subordinate modules (examples: "Foreign Languages", "Langues étrangères", "Fundamental Modules", "UE Fondamentale", "Professional Skills", "Computer Science", "Sciences fondamentales").
+   - CRITICAL EXAMPLE: If a row/heading says "Foreign Languages" and lists "French" and "English" underneath or alongside it, "Foreign Languages" MUST have kind="category", while "French" and "English" MUST each have kind="module" with parentCategory="Foreign Languages".
+3. "schedule_metadata": Professor/instructor names, room numbers, amphitheatres, days, hours, groups (TD/TP/CM labels), semesters, ECTS credits, coefficients, or administrative titles.
+4. "uncertain_item": Any entry where you cannot confidently tell whether it is an individual module or a heading/label. Set needsReview=true.
+
+ADDITIONAL RULES:
+- Interpret table columns separated by " | " and page markers "--- Page N ---".
+- Merge repeated appearances of the same module across multiple days/slots into a single entry.
+- Preserve module names and codes EXACTLY as written when present; leave code as "" if not explicitly printed.
+- NEVER invent modules, codes, categories, or professors not present in the timetable.
+- Include short verbatim evidence from the timetable row/line for every module or uncertain_item.`,
+      input: `TIMETABLE CONTENT (preserving page boundaries and " | " column separators):\n\n${structuredText}`,
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
           type: 'object',
           properties: {
-            name: { type: 'string' },
-            code: { type: 'string' },
-            description: { type: 'string' },
+            categories: {
+              type: 'array',
+              items: { type: 'string' },
+              description: 'General academic grouping headings found in the timetable (NOT individual modules).',
+            },
+            items: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    enum: ['module', 'category', 'schedule_metadata', 'uncertain_item'],
+                  },
+                  name: { type: 'string' },
+                  code: { type: 'string', description: 'Exact course code if printed, otherwise empty string.' },
+                  parentCategory: { type: 'string', description: 'Enclosing category heading if present, otherwise empty string.' },
+                  evidence: { type: 'string', description: 'Brief line snippet from the timetable supporting this item.' },
+                  confidence: { type: 'number', description: 'Confidence from 0 to 1.' },
+                  needsReview: { type: 'boolean' },
+                },
+                required: ['kind', 'name', 'code', 'parentCategory', 'evidence', 'confidence', 'needsReview'],
+              },
+            },
           },
-          required: ['name', 'code', 'description'],
+          required: ['categories', 'items'],
         },
       },
-    },
-  });
+    });
 
-  const parsed = JSON.parse(interaction.output_text?.trim() || '[]');
-  if (!Array.isArray(parsed)) return [];
-  return parsed
-    .map((item) => ({
-      name: String(item.name || '').trim().slice(0, 100),
-      code: String(item.code || '').trim().slice(0, 24),
-      description: String(item.description || '').trim().slice(0, 200),
-    }))
-    .filter((m) => m.name.length >= 2)
-    .slice(0, 20);
+    const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
+    const rawItems = Array.isArray(parsed.items) ? parsed.items : [];
+    const rawCategories = Array.isArray(parsed.categories) ? parsed.categories : [];
+    return validateAndNormalizeTimetableOutput(rawItems, rawCategories, existingModuleNames);
+  } catch (err) {
+    throw new Error(formatAiOperationError('Timetable extraction', err), { cause: err });
+  }
 }
 
 export async function transcribeAudioBuffer(base64Audio: string, mimeType: string): Promise<string> {

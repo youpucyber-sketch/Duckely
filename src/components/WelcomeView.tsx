@@ -1,23 +1,42 @@
-import { ArrowRight, BookOpen, GraduationCap, ShieldCheck, Sun, Moon } from 'lucide-react';
-import { useState } from 'react';
+import { ArrowRight, BookOpen, GraduationCap, ShieldCheck, Sun, Moon, Mail, X, Loader2 } from 'lucide-react';
+import { useState, type FormEvent } from 'react';
 
 interface WelcomeViewProps {
   onSignIn: () => Promise<void>;
+  onEmailSignIn: (email: string, password: string) => Promise<void>;
+  onEmailSignUp: (email: string, password: string, displayName: string) => Promise<void>;
+  onResetPassword: (email: string) => Promise<void>;
   onEnterPreview: () => void;
   authError: string | null;
+  onClearAuthError: () => void;
   darkMode: boolean;
   onToggleDarkMode: () => void;
 }
 
+type AuthModalMode = 'signin' | 'signup' | 'reset';
+
 export function WelcomeView({
   onSignIn,
+  onEmailSignIn,
+  onEmailSignUp,
+  onResetPassword,
   onEnterPreview,
   authError,
+  onClearAuthError,
   darkMode,
   onToggleDarkMode,
 }: WelcomeViewProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
+
+  const [showEmailModal, setShowEmailModal] = useState(false);
+  const [mode, setMode] = useState<AuthModalMode>('signin');
+  const [displayName, setDisplayName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [submittingEmail, setSubmittingEmail] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [resetSent, setResetSent] = useState<string | null>(null);
 
   const handleGoogleSignIn = async () => {
     setSigningIn(true);
@@ -27,6 +46,70 @@ export function WelcomeView({
       setSigningIn(false);
     }
   };
+
+  const openModal = (initialMode: AuthModalMode) => {
+    onClearAuthError();
+    setLocalError(null);
+    setResetSent(null);
+    setMode(initialMode);
+    setShowEmailModal(true);
+  };
+
+  const closeModal = () => {
+    setShowEmailModal(false);
+    setLocalError(null);
+    setResetSent(null);
+    setPassword('');
+    onClearAuthError();
+  };
+
+  const handleEmailSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setLocalError(null);
+    setResetSent(null);
+    onClearAuthError();
+
+    const cleanEmail = email.trim();
+    if (!cleanEmail) {
+      setLocalError('Please enter your email address.');
+      return;
+    }
+
+    if (mode === 'reset') {
+      setSubmittingEmail(true);
+      try {
+        await onResetPassword(cleanEmail);
+        setResetSent(`If an account exists for ${cleanEmail}, a password reset link has been sent.`);
+      } catch {
+        // Error surfaced via authError
+      } finally {
+        setSubmittingEmail(false);
+      }
+      return;
+    }
+
+    if (password.length < 6) {
+      setLocalError('Password must be at least 6 characters.');
+      return;
+    }
+
+    setSubmittingEmail(true);
+    try {
+      if (mode === 'signup') {
+        await onEmailSignUp(cleanEmail, password, displayName.trim());
+      } else {
+        await onEmailSignIn(cleanEmail, password);
+      }
+      setPassword('');
+      setShowEmailModal(false);
+    } catch {
+      // Error surfaced via authError
+    } finally {
+      setSubmittingEmail(false);
+    }
+  };
+
+  const displayedError = localError || authError;
 
   return (
     <div className="min-h-screen bg-[#F8F9FB] text-[#111827] dark:bg-[#0C1118] dark:text-[#F1F5F9] flex flex-col">
@@ -48,7 +131,7 @@ export function WelcomeView({
             </a>
           </nav>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
             <button
               type="button"
               onClick={onToggleDarkMode}
@@ -59,9 +142,16 @@ export function WelcomeView({
             </button>
             <button
               type="button"
+              onClick={() => openModal('signin')}
+              className="px-3.5 py-2 text-sm font-medium rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131B26] text-[#1E293B] dark:text-[#E2E8F0] hover:bg-[#F8FAFC] dark:hover:bg-[#1E293B] transition-colors whitespace-nowrap shrink-0"
+            >
+              Sign in with email
+            </button>
+            <button
+              type="button"
               onClick={handleGoogleSignIn}
               disabled={signingIn}
-              className="px-4 py-2 text-sm font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+              className="hidden sm:inline-flex px-4 py-2 text-sm font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8] transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
             >
               {signingIn ? 'Signing in…' : 'Sign in with Google'}
             </button>
@@ -83,7 +173,7 @@ export function WelcomeView({
                 Duckely organizes your modules into lessons and exercises, lets you read PDFs right inside the app, and gives you a focused AI Tutor that remembers where you need help.
               </p>
 
-              {authError && (
+              {authError && !showEmailModal && (
                 <div
                   role="alert"
                   className="mb-6 p-3.5 rounded-lg border border-[#FCA5A5] bg-[#FEF2F2] text-[#991B1B] dark:border-[#7F1D1D] dark:bg-[#450A0A]/40 dark:text-[#FCA5A5] text-sm"
@@ -92,26 +182,34 @@ export function WelcomeView({
                 </div>
               )}
 
-              <div className="flex flex-wrap items-center gap-3.5">
+              <div className="flex flex-wrap items-center gap-3">
                 <button
                   type="button"
                   onClick={handleGoogleSignIn}
                   disabled={signingIn}
                   className="px-6 py-3 text-sm font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8] transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-60"
                 >
-                  {signingIn ? 'Opening Google Sign-In…' : 'Get started'}
+                  {signingIn ? 'Opening Google Sign-In…' : 'Continue with Google'}
                   <ArrowRight className="w-4 h-4" />
                 </button>
                 <button
                   type="button"
+                  onClick={() => openModal('signin')}
+                  className="px-5 py-3 text-sm font-medium rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131B26] text-[#1E293B] dark:text-[#E2E8F0] hover:bg-[#F8FAFC] dark:hover:bg-[#1E293B] transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+                >
+                  <Mail className="w-4 h-4" />
+                  Email &amp; password
+                </button>
+                <button
+                  type="button"
                   onClick={onEnterPreview}
-                  className="px-5 py-3 text-sm font-medium rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131B26] text-[#1E293B] dark:text-[#E2E8F0] hover:bg-[#F8FAFC] dark:hover:bg-[#1E293B] transition-colors whitespace-nowrap shrink-0"
+                  className="px-4 py-3 text-sm font-medium text-[#475569] dark:text-[#CBD5E1] hover:text-[#1E3A8A] dark:hover:text-[#60A5FA] transition-colors whitespace-nowrap shrink-0"
                 >
                   Preview workspace
                 </button>
               </div>
               <p className="mt-4 text-xs text-[#64748B] dark:text-[#94A3B8]">
-                Works with Moodle Web Services or manual course setup. No Moodle passwords stored.
+                Set up your modules manually or by uploading your timetable. Moodle integration is coming soon.
               </p>
             </div>
 
@@ -175,6 +273,210 @@ export function WelcomeView({
           <span>Clear university learning with source-grounded AI tutoring</span>
         </div>
       </footer>
+
+      {/* Email & Password Sign-In / Sign-Up / Reset Modal */}
+      {showEmailModal && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="email-auth-title"
+        >
+          <div className="w-full max-w-md rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] p-6 sm:p-7 space-y-5 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2
+                  id="email-auth-title"
+                  className="font-serif text-2xl font-semibold text-[#0F172A] dark:text-white"
+                >
+                  {mode === 'signup'
+                    ? 'Create your account'
+                    : mode === 'reset'
+                      ? 'Reset your password'
+                      : 'Sign in with email'}
+                </h2>
+                <p className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-1">
+                  {mode === 'signup'
+                    ? 'Use your email and a password of at least 6 characters.'
+                    : mode === 'reset'
+                      ? 'Enter your email to receive a password reset link.'
+                      : 'Sign in to access your private modules and AI Tutor.'}
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close sign in dialog"
+                onClick={closeModal}
+                className="p-1.5 rounded-lg text-[#64748B] hover:text-[#0F172A] dark:hover:text-white hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {mode !== 'reset' && (
+              <div className="grid grid-cols-2 rounded-lg border border-[#E4E7EC] dark:border-[#222E3F] p-1 bg-[#F8F9FB] dark:bg-[#0C1118] text-xs font-medium">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('signin');
+                    setLocalError(null);
+                    onClearAuthError();
+                  }}
+                  className={`py-1.5 rounded-md transition-colors ${
+                    mode === 'signin'
+                      ? 'bg-white dark:bg-[#131B26] text-[#0F172A] dark:text-white shadow-xs'
+                      : 'text-[#64748B] hover:text-[#0F172A] dark:hover:text-white'
+                  }`}
+                >
+                  Sign in
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('signup');
+                    setLocalError(null);
+                    onClearAuthError();
+                  }}
+                  className={`py-1.5 rounded-md transition-colors ${
+                    mode === 'signup'
+                      ? 'bg-white dark:bg-[#131B26] text-[#0F172A] dark:text-white shadow-xs'
+                      : 'text-[#64748B] hover:text-[#0F172A] dark:hover:text-white'
+                  }`}
+                >
+                  Create account
+                </button>
+              </div>
+            )}
+
+            <form onSubmit={handleEmailSubmit} className="space-y-4">
+              {mode === 'signup' && (
+                <div>
+                  <label htmlFor="auth-name" className="block text-xs font-medium text-[#475569] dark:text-[#CBD5E1] mb-1">
+                    Name (optional)
+                  </label>
+                  <input
+                    id="auth-name"
+                    type="text"
+                    autoComplete="name"
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                    placeholder="e.g., Sam Student"
+                    className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]"
+                  />
+                </div>
+              )}
+
+              <div>
+                <label htmlFor="auth-email" className="block text-xs font-medium text-[#475569] dark:text-[#CBD5E1] mb-1">
+                  Email address
+                </label>
+                <input
+                  id="auth-email"
+                  type="email"
+                  required
+                  autoComplete="email"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  placeholder="student@university.edu"
+                  className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]"
+                />
+              </div>
+
+              {mode !== 'reset' && (
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <label htmlFor="auth-password" className="block text-xs font-medium text-[#475569] dark:text-[#CBD5E1]">
+                      Password
+                    </label>
+                    {mode === 'signin' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMode('reset');
+                          setLocalError(null);
+                          setResetSent(null);
+                          onClearAuthError();
+                        }}
+                        className="text-xs text-[#1E3A8A] dark:text-[#60A5FA] hover:underline"
+                      >
+                        Forgot password?
+                      </button>
+                    )}
+                  </div>
+                  <input
+                    id="auth-password"
+                    type="password"
+                    required
+                    minLength={6}
+                    autoComplete={mode === 'signup' ? 'new-password' : 'current-password'}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="At least 6 characters"
+                    className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#1E3A8A]"
+                  />
+                </div>
+              )}
+
+              {displayedError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-lg border border-[#FCA5A5] bg-[#FEF2F2] text-[#991B1B] dark:border-[#7F1D1D] dark:bg-[#450A0A]/40 dark:text-[#FCA5A5] text-xs leading-relaxed"
+                >
+                  {displayedError}
+                </div>
+              )}
+
+              {resetSent && (
+                <div
+                  role="status"
+                  className="p-3 rounded-lg border border-[#A7F3D0] bg-[#ECFDF5] text-[#065F46] dark:border-[#047857] dark:bg-[#064E3B]/30 dark:text-[#6EE7B7] text-xs leading-relaxed"
+                >
+                  {resetSent}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={submittingEmail}
+                className="w-full px-4 py-2.5 text-sm font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8] inline-flex items-center justify-center gap-2 disabled:opacity-60"
+              >
+                {submittingEmail && <Loader2 className="w-4 h-4 animate-spin" />}
+                {mode === 'signup'
+                  ? 'Create account'
+                  : mode === 'reset'
+                    ? 'Send reset link'
+                    : 'Sign in'}
+              </button>
+            </form>
+
+            {mode === 'reset' ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setMode('signin');
+                  setLocalError(null);
+                  setResetSent(null);
+                  onClearAuthError();
+                }}
+                className="w-full text-center text-xs font-medium text-[#64748B] hover:text-[#0F172A] dark:hover:text-white"
+              >
+                Back to sign in
+              </button>
+            ) : (
+              <div className="pt-3 border-t border-[#E4E7EC] dark:border-[#222E3F] space-y-2.5">
+                <button
+                  type="button"
+                  disabled={signingIn}
+                  onClick={handleGoogleSignIn}
+                  className="w-full px-4 py-2 text-xs font-medium rounded-lg border border-[#CBD5E1] dark:border-[#334155] text-[#1E293B] dark:text-[#E2E8F0] hover:bg-[#F8FAFC] dark:hover:bg-[#1E293B] disabled:opacity-60"
+                >
+                  Or continue with Google
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

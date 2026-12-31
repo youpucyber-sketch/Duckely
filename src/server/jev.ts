@@ -1,9 +1,11 @@
 import { AI_CONFIG, getOpenRouterKey, hasOpenRouterKey, logAiUsage } from './aiConfig.ts';
 import type { DocumentAiClassification, DocumentSection, JevDocCategory } from '../db/schema.ts';
 import type { DocumentType } from '../utils/classify.ts';
+import type { RawPageContent } from '../utils/rag.ts';
 import {
   buildClassificationCacheKey,
   buildLocalFallbackClassification,
+  buildStructuredDocumentSample,
   buildStudentClassificationExplanation,
   computeLocalModuleSignals,
   deriveConservativeOutcome,
@@ -89,13 +91,15 @@ async function callOpenRouterDecisionsWithRetry(
 /**
  * Verifies document relevance, category (lesson vs exercise vs mixed vs other vs unclear),
  * and content sufficiency using OpenRouter Jev 1.16 Decisions API (`POST /api/v1/decisions`).
- * Never uses chat completions. Falls back honestly to local heuristics when OPENROUTER_API_KEY
- * is not configured or unavailable.
+ * Samples across multiple pages preserving page numbers and headings.
+ * Keeps content-hash + module-context caching unless `forceRefresh` is explicitly requested.
  */
 export async function classifyDocumentWithJev(params: {
   userId: number;
   filename: string;
+  displayTitle?: string;
   textSample: string;
+  pages?: RawPageContent[];
   contentHash: string;
   localDocType: DocumentType;
   moduleId: number | null;
@@ -104,6 +108,7 @@ export async function classifyDocumentWithJev(params: {
   moduleDescription?: string;
   currentSection: DocumentSection;
   cachedClassification?: DocumentAiClassification | null;
+  forceRefresh?: boolean;
 }): Promise<DocumentAiClassification> {
   const model = AI_CONFIG.openRouterJevModel;
   const cacheKey = buildClassificationCacheKey({
@@ -114,8 +119,9 @@ export async function classifyDocumentWithJev(params: {
     model,
   });
 
-  // Return cached result when content hash + module context + model match
+  // Return cached result when content hash + module context + model match (unless user clicked Re-check)
   if (
+    !params.forceRefresh &&
     params.cachedClassification &&
     params.cachedClassification.cacheKey === cacheKey
   ) {
@@ -131,9 +137,14 @@ export async function classifyDocumentWithJev(params: {
     return { ...params.cachedClassification, cacheHit: true };
   }
 
+  const structuredSample =
+    params.pages && params.pages.length > 0
+      ? buildStructuredDocumentSample(params.pages, 4200)
+      : buildStructuredDocumentSample([{ pageNumber: 1, text: params.textSample }], 4200);
+
   const localSignals = computeLocalModuleSignals({
     filename: params.filename,
-    textSample: params.textSample,
+    textSample: `${params.displayTitle || ''} ${params.textSample}`,
     moduleName: params.moduleName || '',
     moduleCode: params.moduleCode,
     moduleDescription: params.moduleDescription,
@@ -166,15 +177,16 @@ export async function classifyDocumentWithJev(params: {
     });
   }
 
-  const excerpt = params.textSample.replace(/\s+/g, ' ').trim().slice(0, 3800);
   const state = [
     `University module: ${params.moduleName || 'Not yet assigned'}${params.moduleCode ? ` (${params.moduleCode})` : ''}`,
-    params.moduleDescription ? `Module description: ${params.moduleDescription.slice(0, 240)}` : '',
+    params.moduleDescription ? `Module description: ${params.moduleDescription.slice(0, 260)}` : '',
     `Filename: ${params.filename}`,
+    params.displayTitle ? `Document title: ${params.displayTitle}` : '',
     `Current section chosen by student: ${params.currentSection}`,
-    `Word count: ${localSignals.wordCount}`,
-    `Keyword overlap score: ${localSignals.keywordOverlap}`,
-    `Document excerpt:\n${excerpt}`,
+    `Total word count: ${localSignals.wordCount}`,
+    `Keyword overlap score (title + sampled content vs module): ${localSignals.keywordOverlap}`,
+    `Filename matches module name/code: ${localSignals.filenameMatchedModule ? 'yes' : 'no'}`,
+    `Multi-page structured document excerpt (headings and page markers preserved):\n${structuredSample}`,
   ]
     .filter(Boolean)
     .join('\n');
@@ -182,9 +194,9 @@ export async function classifyDocumentWithJev(params: {
   const questions: Record<string, unknown> = {
     document_category: {
       type: 'choice',
-      instructions: 'Classify the academic role of this university document.',
+      instructions: 'Classify the academic role of this university document based on headings, structure, and content across the sampled pages.',
       criteria: {
-        lesson: 'Lecture slides, course notes, textbook chapter, theory explanation, definitions, or summary sheet.',
+        lesson: 'Lecture slides, course notes, textbook chapter, theory explanation, definitions, or summary sheet (e.g., Cours1.pdf, Chapter 1).',
         exercise: 'Problem set, practical lab (TP/TD), worksheet, quiz, past exam, or worked solution/correction.',
         mixed: 'Contains both substantial lesson theory and multiple practice exercises/problems in the same file.',
         other: 'Administrative syllabus, timetable, cover page, bibliography, or unrelated material.',
@@ -195,7 +207,7 @@ export async function classifyDocumentWithJev(params: {
       type: 'noul',
       instructions: 'Does this document contain enough readable, coherent academic text to be studied with an AI tutor?',
       criteria: {
-        true: 'Readable academic content with clear sentences, formulas, or exercises suitable for studying.',
+        true: 'Readable academic content with clear sentences, headings, formulas, or exercises suitable for studying.',
         false: 'Mostly empty, corrupted OCR, unreadable symbols, or too little substance to teach from.',
       },
     },
@@ -204,10 +216,10 @@ export async function classifyDocumentWithJev(params: {
   if (params.moduleName) {
     questions.module_relevance = {
       type: 'noul',
-      instructions: `Does this document plausibly belong to the university module "${params.moduleName}"?`,
+      instructions: `Does this document plausibly belong to or support the university module "${params.moduleName}"? Treat generic filenames (like Cours1.pdf) or broad introductory theory as plausible unless the content clearly belongs to a completely different academic discipline.`,
       criteria: {
-        true: 'The document topics, terminology, or exercises match or reasonably support the specified module.',
-        false: 'The document clearly belongs to a completely different subject or is unrelated to the specified module.',
+        true: 'The document topics, terminology, concepts, or exercises match or reasonably support the specified module (including French/English translations of the subject name).',
+        false: 'Clear, direct contradictory evidence that this document belongs to an unrelated academic discipline (for example, organic chemistry notes inside a Java programming module).',
       },
     };
   }

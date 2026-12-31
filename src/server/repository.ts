@@ -83,6 +83,7 @@ export async function getUserWorkspaceData(userId: number) {
         docType: documents.docType,
         classificationConfidence: documents.classificationConfidence,
         classificationNeedsReview: documents.classificationNeedsReview,
+        reviewState: documents.reviewState,
         aiClassification: documents.aiClassification,
         hasOriginalFile: documents.hasOriginalFile,
         moodleResourceId: documents.moodleResourceId,

@@ -6,11 +6,53 @@ import type {
   JevDocCategory,
 } from '../db/schema.ts';
 import type { DocumentType } from './classify.ts';
+import type { RawPageContent } from './rag.ts';
+
+export type { DocumentReviewState } from './documentReview.ts';
+export { shouldShowDocumentWarning } from './documentReview.ts';
 
 export interface LocalDocumentSignals {
   keywordOverlap: number; // 0..1
   wordCount: number;
   filenameMatchedModule: boolean;
+}
+
+/**
+ * Builds a representative sample across first, middle, and final pages while preserving
+ * page numbers and headings so Jev sees the real structure of multi-page courses.
+ */
+export function buildStructuredDocumentSample(
+  pages: RawPageContent[],
+  maxChars = 4200,
+): string {
+  const cleanPages = pages
+    .map((p) => ({ pageNumber: p.pageNumber, text: p.text.replace(/[ \t]+/g, ' ').trim() }))
+    .filter((p) => p.text.length > 0);
+
+  if (cleanPages.length === 0) return '';
+  if (cleanPages.length === 1) {
+    const p = cleanPages[0];
+    const body = p.text.length <= maxChars ? p.text : `${p.text.slice(0, Math.floor(maxChars * 0.7))}\n...\n${p.text.slice(-Math.floor(maxChars * 0.25))}`;
+    return `[Page ${p.pageNumber}]\n${body}`;
+  }
+
+  // Pick evenly spread pages (first, second if short, middle, last)
+  const pickedIndices = new Set<number>([0]);
+  if (cleanPages.length >= 2) pickedIndices.add(cleanPages.length - 1);
+  if (cleanPages.length >= 3) pickedIndices.add(Math.floor(cleanPages.length / 2));
+  if (cleanPages.length >= 5) pickedIndices.add(1);
+  if (cleanPages.length >= 7) pickedIndices.add(Math.floor(cleanPages.length * 0.75));
+
+  const ordered = Array.from(pickedIndices).sort((a, b) => a - b);
+  const perPageBudget = Math.max(400, Math.floor(maxChars / ordered.length) - 30);
+
+  const sections = ordered.map((idx) => {
+    const p = cleanPages[idx];
+    const excerpt = p.text.slice(0, perPageBudget).trim();
+    return `[Page ${p.pageNumber}]\n${excerpt}`;
+  });
+
+  return sections.join('\n\n').slice(0, maxChars);
 }
 
 export function buildClassificationCacheKey(params: {
@@ -39,6 +81,10 @@ function tokenizeSimple(input: string): string[] {
     .filter((w) => w.length >= 3);
 }
 
+const STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'into', 'from', 'des', 'les', 'une', 'sur', 'dans', 'pour', 'par', 'aux', 'cours', 'chapitre', 'chapter', 'lecture', 'notes', 'page', 'pdf',
+]);
+
 export function computeLocalModuleSignals(params: {
   filename: string;
   textSample: string;
@@ -49,14 +95,16 @@ export function computeLocalModuleSignals(params: {
   const words = params.textSample.trim().split(/\s+/).filter(Boolean);
   const wordCount = words.length;
 
-  const moduleTokens = new Set([
-    ...tokenizeSimple(params.moduleName),
-    ...tokenizeSimple(params.moduleCode || ''),
-    ...tokenizeSimple(params.moduleDescription || ''),
-  ]);
+  const moduleTokens = new Set(
+    [
+      ...tokenizeSimple(params.moduleName),
+      ...tokenizeSimple(params.moduleCode || ''),
+      ...tokenizeSimple(params.moduleDescription || ''),
+    ].filter((w) => !STOP_WORDS.has(w)),
+  );
   const docTokens = new Set([
     ...tokenizeSimple(params.filename),
-    ...tokenizeSimple(params.textSample.slice(0, 4000)),
+    ...tokenizeSimple(params.textSample.slice(0, 6000)),
   ]);
 
   if (moduleTokens.size === 0) {
@@ -68,13 +116,13 @@ export function computeLocalModuleSignals(params: {
     if (docTokens.has(tok)) matched += 1;
   }
 
-  const filenameLower = params.filename.toLowerCase();
-  const codeHit = Boolean(
-    params.moduleCode &&
-      params.moduleCode.trim().length >= 3 &&
-      filenameLower.includes(params.moduleCode.toLowerCase().replace(/[^a-z0-9]/g, '')),
-  );
-  const nameTokens = tokenizeSimple(params.moduleName);
+  const filenameLower = params.filename
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  const codeCompact = (params.moduleCode || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const codeHit = Boolean(codeCompact.length >= 3 && filenameLower.replace(/[^a-z0-9]/g, '').includes(codeCompact));
+  const nameTokens = tokenizeSimple(params.moduleName).filter((w) => !STOP_WORDS.has(w));
   const filenameMatchedModule =
     codeHit || nameTokens.some((tok) => tok.length >= 4 && filenameLower.includes(tok));
 
@@ -111,7 +159,7 @@ export function deriveConservativeOutcome(params: {
   confidenceLabel: 'high' | 'moderate' | 'low';
   needsReview: boolean;
 } {
-  // Too short / unreadable content always flagged first
+  // Situation 3a: Too little readable content — never treat as a subject mismatch
   if (
     params.wordCount < 25 ||
     (!params.contentSufficient && (params.contentSufficiencyProbability ?? 0.5) >= 0.45)
@@ -123,13 +171,16 @@ export function deriveConservativeOutcome(params: {
     };
   }
 
-  // Only flag possible mismatch conservatively when probability strongly indicates irrelevance
+  // Situation 2: Strong contradictory evidence ONLY (never treat borderline/insufficient uncertainty as mismatch)
   if (params.hasModule && params.moduleRelevance === false) {
     const p = params.moduleRelevanceProbability ?? 0.5;
-    if (p <= 0.32 || p >= 0.72) {
+    // OpenRouter noul returns probability of the TRUE class or confidence depending on answer;
+    // require strong probability away from 0.5 AND sufficient content before flagging possible_mismatch.
+    const strongIrrelevance = params.wordCount >= 60 && (p <= 0.28 || p >= 0.78);
+    if (strongIrrelevance) {
       return {
         outcome: 'possible_mismatch',
-        confidenceLabel: p <= 0.2 || p >= 0.8 ? 'high' : 'moderate',
+        confidenceLabel: p <= 0.2 || p >= 0.85 ? 'high' : 'moderate',
         needsReview: true,
       };
     }
@@ -140,9 +191,10 @@ export function deriveConservativeOutcome(params: {
     };
   }
 
+  // Situation 3b: Insufficient evidence to classify category confidently
   if (
     params.docCategory === 'unclear' ||
-    (params.categoryProbability !== null && params.categoryProbability < 0.55)
+    (params.categoryProbability !== null && params.categoryProbability < 0.52)
   ) {
     return {
       outcome: 'uncertain',
@@ -151,10 +203,11 @@ export function deriveConservativeOutcome(params: {
     };
   }
 
+  // Situation 1: Document clearly matches module
   const strongRelevance =
     !params.hasModule ||
     (params.moduleRelevance === true &&
-      (params.moduleRelevanceProbability === null || params.moduleRelevanceProbability >= 0.68));
+      (params.moduleRelevanceProbability === null || params.moduleRelevanceProbability >= 0.65));
 
   if (strongRelevance) {
     return {
@@ -192,10 +245,10 @@ export function buildStudentClassificationExplanation(params: {
     return `Too little readable text was extracted to verify this file reliably${sourceNote}. You can open it to inspect, keep it, or upload a clearer copy.`;
   }
   if (params.outcome === 'possible_mismatch') {
-    return `This document may not belong to ${targetName}${sourceNote}. Please review it before keeping, moving it to another module, or deleting it.`;
+    return `This document appears to cover a different topic than ${targetName}${sourceNote}. Please review it before keeping, moving it to another module, or deleting it.`;
   }
   if (params.outcome === 'uncertain') {
-    return `Duckely could not confirm with high confidence where this file fits in ${targetName}${sourceNote}. Verify its module and section below.`;
+    return `There wasn't enough clear evidence to confirm automatically whether this belongs in ${targetName}${sourceNote}. That does not mean it is wrong — click Keep if it is in the right place.`;
   }
 
   const suggested = mapCategoryToSuggestedSection(params.docCategory);
@@ -231,26 +284,24 @@ export function buildLocalFallbackClassification(params: {
   const contentSufficient = signals.wordCount >= 25;
   const hasModule = Boolean(params.moduleName && params.moduleName.trim().length > 0);
 
-  // Conservative local-only relevance signal: only flag mismatch when we have zero overlap
-  // AND enough text AND a meaningful module name (never invent high confidence locally).
   const likelyIrrelevant =
     hasModule &&
     signals.wordCount >= 80 &&
     !signals.filenameMatchedModule &&
-    signals.keywordOverlap === 0 &&
-    params.moduleName!.trim().split(/\s+/).length >= 1;
+    signals.keywordOverlap === 0;
 
   const moduleRelevance = hasModule ? !likelyIrrelevant : null;
   const outcome: ClassificationOutcome = !contentSufficient
     ? 'insufficient_content'
     : likelyIrrelevant
       ? 'uncertain' // Local check stays cautious — never asserts hard mismatch without Jev
-      : signals.filenameMatchedModule || signals.keywordOverlap >= 0.35
+      : signals.filenameMatchedModule || signals.keywordOverlap >= 0.3
         ? 'relevant'
         : 'uncertain';
 
   const suggestedSection = mapCategoryToSuggestedSection(docCategory);
-  const needsReview = outcome !== 'relevant' || Boolean(suggestedSection && suggestedSection !== params.currentSection);
+  const needsReview =
+    outcome !== 'relevant' || Boolean(suggestedSection && suggestedSection !== params.currentSection);
 
   return {
     moduleRelevance,

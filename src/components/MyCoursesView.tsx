@@ -12,9 +12,10 @@ import {
   Plus,
   Trash2,
 } from 'lucide-react';
-import type { DocumentSection } from '../db/schema.ts';
+import type { DocumentReviewState, DocumentSection } from '../db/schema.ts';
 import type { DocumentRecord, SubjectRecord } from '../shared/sampleWorkspace.ts';
 import { authFetch } from '../lib/firebase.ts';
+import { shouldShowDocumentWarning } from '../utils/documentReview.ts';
 import { PdfViewerModal } from './PdfViewerModal.tsx';
 
 interface MyCoursesViewProps {
@@ -198,6 +199,7 @@ export function MyCoursesView({
       subjectId?: number | null;
       section?: DocumentSection;
       classificationNeedsReview?: boolean;
+      reviewState?: DocumentReviewState;
     },
   ) => {
     const existing = documents.find((d) => d.id === docId);
@@ -207,6 +209,7 @@ export function MyCoursesView({
       onDemoUpdateDoc({
         ...existing,
         ...patch,
+        reviewState: patch.reviewState ?? existing.reviewState ?? 'accepted',
         classificationNeedsReview: patch.classificationNeedsReview ?? false,
       });
       return;
@@ -338,7 +341,7 @@ export function MyCoursesView({
                 const count = documents.filter((d) => d.subjectId === subj.id).length;
                 const active = activeSubjectId === subj.id;
                 const warnCount = documents.filter(
-                  (d) => d.subjectId === subj.id && (d.classificationNeedsReview || (d.aiClassification && d.aiClassification.outcome !== 'relevant')),
+                  (d) => d.subjectId === subj.id && shouldShowDocumentWarning(d),
                 ).length;
 
                 return (
@@ -563,9 +566,7 @@ export function MyCoursesView({
             ) : (
               visibleDocs.map((doc) => {
                 const ai = doc.aiClassification;
-                const needsWarning =
-                  doc.classificationNeedsReview ||
-                  Boolean(ai && ai.outcome !== 'relevant');
+                const needsWarning = shouldShowDocumentWarning(doc);
                 const targetSwitch: DocumentSection =
                   activeSection === 'lessons' ? 'exercises' : 'lessons';
 
@@ -631,7 +632,12 @@ export function MyCoursesView({
                         <div className="flex flex-wrap items-center gap-2 pl-6">
                           <button
                             type="button"
-                            onClick={() => void handleUpdateDoc(doc.id, { classificationNeedsReview: false })}
+                            onClick={() =>
+                              void handleUpdateDoc(doc.id, {
+                                reviewState: 'accepted',
+                                classificationNeedsReview: false,
+                              })
+                            }
                             className="px-2.5 py-1 rounded border border-[#D97706]/50 font-medium hover:bg-[#FEF3C7] dark:hover:bg-[#78350F]/40"
                           >
                             Keep
@@ -642,6 +648,7 @@ export function MyCoursesView({
                               onClick={() =>
                                 void handleUpdateDoc(doc.id, {
                                   section: ai.suggestedSection!,
+                                  reviewState: 'moved',
                                   classificationNeedsReview: false,
                                 })
                               }
@@ -657,7 +664,11 @@ export function MyCoursesView({
                               value={doc.subjectId ?? ''}
                               onChange={(e) => {
                                 const nextId = e.target.value ? Number(e.target.value) : null;
-                                void handleUpdateDoc(doc.id, { subjectId: nextId });
+                                void handleUpdateDoc(doc.id, {
+                                  subjectId: nextId,
+                                  reviewState: 'moved',
+                                  classificationNeedsReview: false,
+                                });
                               }}
                               className="px-1.5 py-0.5 rounded border border-[#D97706]/50 bg-transparent text-xs"
                             >

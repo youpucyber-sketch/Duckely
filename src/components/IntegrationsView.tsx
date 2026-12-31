@@ -1,5 +1,5 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { ShieldCheck, Volume2, Loader2, LogOut } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Clock, Volume2, Loader2 } from 'lucide-react';
 import type { PublicAiStatus, UserProfileRecord } from '../shared/sampleWorkspace.ts';
 import { authFetch } from '../lib/firebase.ts';
 
@@ -26,18 +26,7 @@ export function IntegrationsView({
   aiStatus,
   userProfile,
   onOpenOnboarding,
-  onRefresh,
 }: IntegrationsViewProps) {
-  const [instanceUrl, setInstanceUrl] = useState('');
-  const [authMethod, setAuthMethod] = useState<'webservice_token' | 'oauth_sso'>('webservice_token');
-  const [serviceToken, setServiceToken] = useState('');
-  const [moodleStatus, setMoodleStatus] = useState<string>('not_configured');
-  const [hasStoredToken, setHasStoredToken] = useState(false);
-  const [siteName, setSiteName] = useState<string | null>(null);
-  const [moodleMsg, setMoodleMsg] = useState<string | null>(null);
-  const [moodleErr, setMoodleErr] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [testing, setTesting] = useState(false);
   const [usageTotals, setUsageTotals] = useState<UsageTotals | null>(null);
 
   // Voice Lab
@@ -51,19 +40,6 @@ export function IntegrationsView({
 
   useEffect(() => {
     if (isDemoPreview) return;
-    authFetch('/api/moodle')
-      .then((res) => res.json())
-      .then((data) => {
-        if (data.connection) {
-          setInstanceUrl(data.connection.instanceUrl || '');
-          setAuthMethod(data.connection.authMethod || 'webservice_token');
-          setMoodleStatus(data.connection.status || 'not_configured');
-          setHasStoredToken(Boolean(data.connection.hasStoredToken));
-          setSiteName(data.connection.siteName || null);
-        }
-      })
-      .catch(() => {});
-
     authFetch('/api/usage')
       .then((res) => res.json())
       .then((data) => {
@@ -71,84 +47,6 @@ export function IntegrationsView({
       })
       .catch(() => {});
   }, [isDemoPreview]);
-
-  const handleSaveMoodle = async (e: FormEvent) => {
-    e.preventDefault();
-    setMoodleErr(null);
-    setMoodleMsg(null);
-    if (isDemoPreview) {
-      setMoodleErr('Sign in with Google to save your institutional Moodle configuration.');
-      return;
-    }
-    setSaving(true);
-    try {
-      const res = await authFetch('/api/moodle', {
-        method: 'PUT',
-        body: JSON.stringify({ instanceUrl: instanceUrl.trim(), authMethod }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not save Moodle configuration.');
-      setMoodleStatus(data.connection.status);
-      setMoodleMsg('Saved. Manual document upload always remains available without Moodle.');
-    } catch (err) {
-      setMoodleErr(err instanceof Error ? err.message : 'Save failed.');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const handleConnectMoodle = async () => {
-    setMoodleErr(null);
-    setMoodleMsg(null);
-    if (isDemoPreview) {
-      setMoodleErr('Sign in with Google to connect an authorized Moodle Web Services endpoint.');
-      return;
-    }
-    if (!instanceUrl.trim() || !serviceToken.trim()) {
-      setMoodleErr('Enter your HTTPS Moodle URL and an authorized Web Service token.');
-      return;
-    }
-    setTesting(true);
-    try {
-      const res = await authFetch('/api/moodle/connect', {
-        method: 'POST',
-        body: JSON.stringify({
-          instanceUrl: instanceUrl.trim(),
-          serviceToken: serviceToken.trim(),
-          authMethod,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Connection failed.');
-      setMoodleStatus('connected');
-      setSiteName(data.siteName || null);
-      setHasStoredToken(Boolean(data.tokenPersisted));
-      setMoodleMsg(
-        `Connected to ${data.siteName || 'Moodle'}${data.courses?.length ? ` · ${data.courses.length} courses detected` : ''}.`,
-      );
-      setServiceToken('');
-      await onRefresh();
-    } catch (err) {
-      setMoodleErr(err instanceof Error ? err.message : 'Connection failed.');
-    } finally {
-      setTesting(false);
-    }
-  };
-
-  const handleDisconnectMoodle = async () => {
-    setMoodleErr(null);
-    setMoodleMsg(null);
-    try {
-      await authFetch('/api/moodle/disconnect', { method: 'DELETE' });
-      setMoodleStatus('not_configured');
-      setHasStoredToken(false);
-      setSiteName(null);
-      setMoodleMsg('Moodle disconnected and stored token wiped.');
-      await onRefresh();
-    } catch (err) {
-      setMoodleErr(err instanceof Error ? err.message : 'Disconnect failed.');
-    }
-  };
 
   const handleTestVoice = async () => {
     setVoiceErr(null);
@@ -186,7 +84,7 @@ export function IntegrationsView({
             Settings
           </h1>
           <p className="text-sm text-[#475569] dark:text-[#94A3B8] mt-1">
-            University setup, Moodle connection, AI model status, and voice preferences.
+            University setup, Moodle status, AI model configuration, and voice preferences.
           </p>
         </div>
         <button
@@ -215,91 +113,32 @@ export function IntegrationsView({
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        {/* Moodle Integration */}
-        <section className="lg:col-span-7 p-6 rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] space-y-5">
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <h2 className="font-serif text-xl font-semibold text-[#0F172A] dark:text-white">
-                Moodle Web Services
-              </h2>
-              <p className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-1">
-                Status: {moodleStatus.replace(/_/g, ' ')}
-                {siteName ? ` · ${siteName}` : ''}
-                {hasStoredToken ? ' · Token stored encrypted' : ''}
-              </p>
+        {/* Moodle Integration — Temporarily Disabled */}
+        <section className="lg:col-span-7 p-6 sm:p-7 rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] space-y-5 flex flex-col justify-between">
+          <div className="space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-xs font-medium text-[#64748B] dark:text-[#94A3B8] mb-1">
+                  Coming soon
+                </p>
+                <h2 className="font-serif text-xl sm:text-2xl font-semibold text-[#0F172A] dark:text-white">
+                  Moodle Integration — Coming Soon
+                </h2>
+              </div>
+              <Clock className="w-5 h-5 text-[#64748B] dark:text-[#94A3B8] shrink-0 mt-1" />
             </div>
-            <ShieldCheck className="w-5 h-5 text-[#047857] dark:text-[#34D399] shrink-0" />
+
+            <p className="text-sm text-[#475569] dark:text-[#CBD5E1] leading-relaxed">
+              Direct connection to your university Moodle platform is temporarily unavailable while we prepare an improved integration.
+            </p>
+            <p className="text-sm text-[#475569] dark:text-[#94A3B8] leading-relaxed">
+              In the meantime, you can add your modules manually or upload your timetable and course files directly in My Courses.
+            </p>
           </div>
 
           <div className="p-3.5 rounded-lg bg-[#F8F9FB] dark:bg-[#0C1118] border border-[#E4E7EC] dark:border-[#222E3F] text-xs text-[#475569] dark:text-[#CBD5E1] leading-relaxed">
-            Duckely never requests or stores your Moodle password. Authorized Web Service tokens are encrypted on the server and cleared when you disconnect. Manual uploads always work without Moodle.
+            Your existing modules, uploaded lessons, exercises, and AI Tutor sessions are unaffected and fully available.
           </div>
-
-          <form onSubmit={handleSaveMoodle} className="space-y-4">
-            <div>
-              <label htmlFor="moodle-url" className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
-                University Moodle HTTPS URL
-              </label>
-              <input
-                id="moodle-url"
-                type="url"
-                value={instanceUrl}
-                onChange={(e) => setInstanceUrl(e.target.value)}
-                placeholder="https://moodle.university.edu"
-                className="w-full px-3 py-2 text-sm rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="moodle-token" className="block text-xs font-medium text-[#475569] dark:text-[#94A3B8] mb-1">
-                Authorized Web Service token
-              </label>
-              <input
-                id="moodle-token"
-                type="password"
-                autoComplete="off"
-                value={serviceToken}
-                onChange={(e) => setServiceToken(e.target.value)}
-                placeholder="Paste to connect or refresh courses"
-                className="w-full px-3 py-2 text-sm rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white"
-              />
-            </div>
-
-            {moodleErr && (
-              <p role="alert" className="text-xs text-[#B91C1C] dark:text-[#F87171]">{moodleErr}</p>
-            )}
-            {moodleMsg && (
-              <p className="text-xs text-[#047857] dark:text-[#34D399]">{moodleMsg}</p>
-            )}
-
-            <div className="flex flex-wrap gap-2.5">
-              <button
-                type="button"
-                disabled={testing}
-                onClick={() => void handleConnectMoodle()}
-                className="px-4 py-2 text-xs font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] disabled:opacity-60"
-              >
-                {testing ? 'Connecting…' : 'Connect & detect courses'}
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="px-4 py-2 text-xs font-medium rounded-lg border border-[#CBD5E1] dark:border-[#334155] text-[#0F172A] dark:text-white"
-              >
-                {saving ? 'Saving…' : 'Save URL'}
-              </button>
-              {(moodleStatus === 'connected' || hasStoredToken) && !isDemoPreview && (
-                <button
-                  type="button"
-                  onClick={() => void handleDisconnectMoodle()}
-                  className="px-4 py-2 text-xs font-medium rounded-lg border border-[#FCA5A5] text-[#B91C1C] dark:text-[#FCA5A5] inline-flex items-center gap-1.5"
-                >
-                  <LogOut className="w-3.5 h-3.5" />
-                  Disconnect
-                </button>
-              )}
-            </div>
-          </form>
         </section>
 
         {/* Right Column: AI Provider Status, Usage & Voice Preview */}
@@ -308,10 +147,14 @@ export function IntegrationsView({
             <h2 className="font-serif text-lg font-semibold text-[#0F172A] dark:text-white">
               AI configuration
             </h2>
-            <div className="space-y-1.5 text-[#475569] dark:text-[#CBD5E1]">
+            <div className="space-y-2 text-[#475569] dark:text-[#CBD5E1]">
               <p>
-                <strong className="text-[#0F172A] dark:text-white">Tutor &amp; Memory (Gemini):</strong>{' '}
-                {aiConfigured ? `Configured (${aiStatus?.geminiTutorModel || 'gemini-helium'})` : 'Not configured'}
+                <strong className="text-[#0F172A] dark:text-white">Tutor model (Gemini):</strong>{' '}
+                {aiConfigured ? aiStatus?.geminiTutorModel || 'gemini-3.8-flash' : 'Not configured'}
+              </p>
+              <p>
+                <strong className="text-[#0F172A] dark:text-white">Extraction &amp; summary model:</strong>{' '}
+                {aiConfigured ? aiStatus?.geminiLightModel || 'gemini-3.5-flash-lite' : 'Not configured'}
               </p>
               <p>
                 <strong className="text-[#0F172A] dark:text-white">Document Check (OpenRouter Jev 1.16):</strong>{' '}
@@ -320,8 +163,8 @@ export function IntegrationsView({
                   : 'Not configured — using local fallback check'}
               </p>
               <p>
-                <strong className="text-[#0F172A] dark:text-white">Memory compression:</strong>{' '}
-                Every ~{aiStatus?.memorySummaryExchangeThreshold ?? 10} exchanges
+                <strong className="text-[#0F172A] dark:text-white">Session rollover:</strong>{' '}
+                Every {aiStatus?.sessionRolloverMessageThreshold ?? 20} messages (previous sessions saved read-only)
               </p>
             </div>
             {usageTotals && (

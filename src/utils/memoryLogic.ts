@@ -7,14 +7,64 @@ export interface MemoryTriggerInput {
 }
 
 /**
- * Determines whether Layer 2 session memory summarization should trigger.
- * 1 exchange = ~2 messages (student + tutor).
+ * Determines whether internal Layer 2 session memory compression should trigger
+ * as a context-size safeguard (or at exchange threshold).
  */
 export function shouldTriggerMemorySummary(input: MemoryTriggerInput): boolean {
   const unsummarizedExchanges = Math.floor(input.unsummarizedMessages / 2);
   if (unsummarizedExchanges >= input.exchangeThreshold) return true;
   if (input.unsummarizedMessages >= 6 && input.unsummarizedChars >= input.charThreshold) return true;
   return false;
+}
+
+/**
+ * Determines whether the visible session rollover should execute.
+ * Counts actual persisted chat messages (production default: 20 = ~10 student + 10 tutor).
+ */
+export function shouldRolloverSession(input: {
+  totalPersistedMessages: number;
+  messageThreshold: number;
+  sessionStatus?: string | null;
+}): boolean {
+  if (input.sessionStatus && input.sessionStatus !== 'active') return false;
+  return input.totalPersistedMessages >= Math.max(4, input.messageThreshold);
+}
+
+/**
+ * Internal safeguard for unusually verbose conversations before the visible 20-message rollover.
+ */
+export function shouldTriggerContextSafeguard(input: {
+  unsummarizedMessages: number;
+  unsummarizedChars: number;
+  charThreshold: number;
+}): boolean {
+  return input.unsummarizedMessages >= 6 && input.unsummarizedChars >= input.charThreshold;
+}
+
+export function formatSessionLabel(sessionNumber: number | null | undefined): string {
+  const num = typeof sessionNumber === 'number' && sessionNumber >= 1 ? Math.floor(sessionNumber) : 1;
+  return `Session ${num}`;
+}
+
+export const DECLARED_LEVEL_OPTIONS = [
+  { level: 1, label: 'Starting from zero', short: 'Zero' },
+  { level: 2, label: 'Basic familiarity', short: 'Basic' },
+  { level: 3, label: 'Intermediate understanding', short: 'Intermediate' },
+  { level: 4, label: 'Good understanding', short: 'Good' },
+  { level: 5, label: 'Advanced understanding', short: 'Advanced' },
+] as const;
+
+export function getDeclaredLevelLabel(level: number | null | undefined): string | null {
+  if (typeof level !== 'number') return null;
+  return DECLARED_LEVEL_OPTIONS.find((o) => o.level === level)?.label ?? null;
+}
+
+export function declaredLevelToInitialDifficulty(
+  level: number | null | undefined,
+): 'beginner' | 'intermediate' | 'exam_ready' {
+  if (typeof level !== 'number' || level <= 2) return 'beginner';
+  if (level === 3) return 'intermediate';
+  return 'exam_ready';
 }
 
 export function mergeUniqueStrings(existing: string[], incoming: string[], maxItems = 14): string[] {
@@ -38,7 +88,7 @@ export function classifyMoodleError(message: string, exceptionCode?: string): Mo
   const hay = `${exceptionCode || ''} ${message}`.toLowerCase();
   if (
     hay.includes('invalidtoken') ||
-    hay.includes('token') && (hay.includes('expired') || hay.includes('invalid') || hay.includes('revoked')) ||
+    (hay.includes('token') && (hay.includes('expired') || hay.includes('invalid') || hay.includes('revoked'))) ||
     hay.includes('accessexception')
   ) {
     return hay.includes('accessexception') || hay.includes('not permitted') || hay.includes('webservice_access')

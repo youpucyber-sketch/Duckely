@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -13,6 +13,10 @@ import {
   CheckCircle2,
   AlertCircle,
   Loader2,
+  ArrowLeft,
+  ArrowRight,
+  Archive,
+  X,
 } from 'lucide-react';
 import type { CitationRef } from '../db/schema.ts';
 import type {
@@ -22,6 +26,11 @@ import type {
   TutorSessionRecord,
 } from '../shared/sampleWorkspace.ts';
 import { LEARNING_STAGES } from '../utils/mastery.ts';
+import {
+  DECLARED_LEVEL_OPTIONS,
+  formatSessionLabel,
+  getDeclaredLevelLabel,
+} from '../utils/memoryLogic.ts';
 import { authFetch } from '../lib/firebase.ts';
 
 interface TutorWorkspaceViewProps {
@@ -43,38 +52,48 @@ export function TutorWorkspaceView({
   initialSubjectId,
   onRefresh,
 }: TutorWorkspaceViewProps) {
-  const [selectedModuleFilter, setSelectedModuleFilter] = useState<string>(
-    initialSubjectId ? String(initialSubjectId) : subjects[0]?.id ? String(subjects[0].id) : '',
-  );
-  const filteredSessions = selectedModuleFilter
-    ? sessions.filter((s) => String(s.subjectId ?? '') === selectedModuleFilter)
-    : sessions;
+  // Step 1: Module-first selection (never "All modules")
+  const [selectedSubjectId, setSelectedSubjectId] = useState<number | null>(initialSubjectId);
+  const [editingLevel, setEditingLevel] = useState(false);
+  const [savingLevel, setSavingLevel] = useState(false);
+  const [demoDeclaredLevels, setDemoDeclaredLevels] = useState<Record<number, number>>({});
 
-  const [activeSessionId, setActiveSessionId] = useState<number | null>(
-    filteredSessions[0]?.id ?? sessions[0]?.id ?? null,
-  );
-  const [activeSession, setActiveSession] = useState<TutorSessionRecord | null>(
-    filteredSessions[0] ?? sessions[0] ?? null,
-  );
+  const selectedSubject = subjects.find((s) => s.id === selectedSubjectId) ?? null;
+  const effectiveDeclaredLevel = selectedSubject
+    ? isDemoPreview
+      ? demoDeclaredLevels[selectedSubject.id] ?? selectedSubject.declaredLevel ?? null
+      : selectedSubject.declaredLevel ?? null
+    : null;
+
+  const moduleSessions = selectedSubjectId
+    ? sessions
+        .filter((s) => s.subjectId === selectedSubjectId)
+        .sort((a, b) => {
+          const aArchived = a.status === 'archived' ? 1 : 0;
+          const bArchived = b.status === 'archived' ? 1 : 0;
+          if (aArchived !== bArchived) return aArchived - bArchived;
+          return (b.sessionNumber || 1) - (a.sessionNumber || 1) || b.id - a.id;
+        })
+    : [];
+
+  const activeModuleSession = moduleSessions.find((s) => s.status !== 'archived') ?? null;
+
+  const [activeSessionId, setActiveSessionId] = useState<number | null>(null);
+  const [activeSession, setActiveSession] = useState<TutorSessionRecord | null>(null);
   const [activeProfile, setActiveProfile] = useState<LearningProfileRecord | null>(null);
   const [inspectorTab, setInspectorTab] = useState<'sources' | 'memory'>('sources');
-  const [messages, setMessages] = useState<TutorMessageRecord[]>(
-    filteredSessions[0]?.messages ?? sessions[0]?.messages ?? [],
-  );
+  const [messages, setMessages] = useState<TutorMessageRecord[]>([]);
   const [loadingSession, setLoadingSession] = useState(false);
-
-  const [newTitle, setNewTitle] = useState('');
-  const [newMode, setNewMode] = useState<'tutor' | 'rag_chat'>('tutor');
-  const [newSubjectId, setNewSubjectId] = useState<string>(
-    initialSubjectId ? String(initialSubjectId) : subjects[0]?.id ? String(subjects[0].id) : '',
-  );
-  const [newDifficulty, setNewDifficulty] = useState<'beginner' | 'intermediate' | 'exam_ready'>('beginner');
-  const [newLang, setNewLang] = useState<'en' | 'fr'>('en');
-  const [showComposer, setShowComposer] = useState(false);
+  const [creatingSession, setCreatingSession] = useState(false);
 
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [rolloverNotice, setRolloverNotice] = useState<{
+    title: string;
+    message: string;
+    archivedSessionId?: number;
+  } | null>(null);
   const [revealedHints, setRevealedHints] = useState<Record<number, boolean>>({});
   const [selectedCitation, setSelectedCitation] = useState<CitationRef | null>(null);
 
@@ -88,27 +107,39 @@ export function TutorWorkspaceView({
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (initialSubjectId) {
-      setNewSubjectId(String(initialSubjectId));
-      setSelectedModuleFilter(String(initialSubjectId));
+    if (initialSubjectId !== null) {
+      setSelectedSubjectId(initialSubjectId);
+      setEditingLevel(false);
     }
   }, [initialSubjectId]);
 
+  // Auto-select latest active session (or most recent session) when switching module
   useEffect(() => {
-    if (!activeSessionId && sessions.length > 0) {
-      setActiveSessionId(sessions[0].id);
+    if (!selectedSubjectId) {
+      setActiveSessionId(null);
+      return;
     }
-  }, [sessions, activeSessionId]);
+    const belongs = moduleSessions.some((s) => s.id === activeSessionId);
+    if (!belongs) {
+      setActiveSessionId(activeModuleSession?.id ?? moduleSessions[0]?.id ?? null);
+    }
+  }, [selectedSubjectId, moduleSessions, activeModuleSession, activeSessionId]);
 
+  // Load selected session messages & profile
   useEffect(() => {
     if (!activeSessionId) {
       setActiveSession(null);
       setMessages([]);
-      setActiveProfile(null);
+      setActiveProfile(
+        selectedSubjectId
+          ? learningProfiles.find((p) => p.subjectId === selectedSubjectId) ?? null
+          : null,
+      );
       return;
     }
+
     if (isDemoPreview) {
-      const found = sessions.find((s) => s.id === activeSessionId) ?? sessions[0] ?? null;
+      const found = sessions.find((s) => s.id === activeSessionId) ?? null;
       setActiveSession(found);
       setMessages(found?.messages ?? []);
       setActiveProfile(
@@ -116,7 +147,9 @@ export function TutorWorkspaceView({
           ? learningProfiles.find((p) => p.subjectId === found.subjectId) ?? null
           : null,
       );
-      const lastCited = [...(found?.messages ?? [])].reverse().find((m) => m.citations.length > 0)?.citations[0] ?? null;
+      const lastCited =
+        [...(found?.messages ?? [])].reverse().find((m) => m.citations.length > 0)?.citations[0] ??
+        null;
       setSelectedCitation(lastCited);
       return;
     }
@@ -132,7 +165,8 @@ export function TutorWorkspaceView({
           setMessages(data.session.messages || []);
           setActiveProfile(data.learningProfile ?? null);
           const msgs: TutorMessageRecord[] = data.session.messages || [];
-          const lastCited = [...msgs].reverse().find((m) => m.citations.length > 0)?.citations[0] ?? null;
+          const lastCited =
+            [...msgs].reverse().find((m) => m.citations.length > 0)?.citations[0] ?? null;
           setSelectedCitation(lastCited);
         }
       })
@@ -146,41 +180,81 @@ export function TutorWorkspaceView({
     return () => {
       cancelled = true;
     };
-  }, [activeSessionId, isDemoPreview, sessions, learningProfiles]);
+  }, [activeSessionId, isDemoPreview, sessions, learningProfiles, selectedSubjectId]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages.length, sending]);
 
-  const handleCreateSession = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!newTitle.trim()) return;
+  const handleSaveDeclaredLevel = async (level: number) => {
+    if (!selectedSubject) return;
     setErrorMsg(null);
-
     if (isDemoPreview) {
-      setErrorMsg('Sign in with Google to start live AI tutoring sessions grounded in your uploaded courses.');
+      setDemoDeclaredLevels((prev) => ({ ...prev, [selectedSubject.id]: level }));
+      setEditingLevel(false);
       return;
     }
+    setSavingLevel(true);
+    try {
+      const res = await authFetch(`/api/subjects/${selectedSubject.id}/declared-level`, {
+        method: 'POST',
+        body: JSON.stringify({ declaredLevel: level }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not save your starting level.');
+      setEditingLevel(false);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not save your starting level.');
+    } finally {
+      setSavingLevel(false);
+    }
+  };
 
+  const handleNewSession = async () => {
+    if (!selectedSubject) return;
+    setErrorMsg(null);
+    if (isDemoPreview) {
+      setErrorMsg('Sign in with Google to start live AI tutoring sessions grounded in your courses.');
+      return;
+    }
+    setCreatingSession(true);
     try {
       const res = await authFetch('/api/tutor/sessions', {
         method: 'POST',
         body: JSON.stringify({
-          title: newTitle.trim(),
-          mode: newMode,
-          subjectId: newSubjectId ? Number(newSubjectId) : null,
-          difficulty: newDifficulty,
-          language: newLang,
+          subjectId: selectedSubject.id,
         }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not create session.');
-      setNewTitle('');
-      setShowComposer(false);
+      if (!res.ok) throw new Error(data.error || 'Could not start a new session.');
+      setRolloverNotice(null);
       await onRefresh();
       setActiveSessionId(data.session.id);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Could not create session.');
+      setErrorMsg(err instanceof Error ? err.message : 'Could not start a new session.');
+    } finally {
+      setCreatingSession(false);
+    }
+  };
+
+  const handleUpdateSessionOptions = async (patch: { mode?: 'tutor' | 'rag_chat'; language?: 'en' | 'fr' }) => {
+    if (!activeSession || activeSession.status === 'archived') return;
+    if (isDemoPreview) {
+      setActiveSession({ ...activeSession, ...patch });
+      return;
+    }
+    try {
+      const res = await authFetch(`/api/tutor/sessions/${activeSession.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not update session.');
+      setActiveSession(data.session);
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not update session.');
     }
   };
 
@@ -200,7 +274,7 @@ export function TutorWorkspaceView({
 
   const sendMessage = async (text: string, requestHint = false) => {
     const clean = text.trim();
-    if (!clean || !activeSession) return;
+    if (!clean || !activeSession || activeSession.status === 'archived') return;
     setErrorMsg(null);
 
     if (isDemoPreview) {
@@ -212,18 +286,39 @@ export function TutorWorkspaceView({
     try {
       const res = await authFetch(`/api/tutor/sessions/${activeSession.id}/message`, {
         method: 'POST',
-        body: JSON.stringify({ message: clean, requestHint, language: newLang }),
+        body: JSON.stringify({
+          message: clean,
+          requestHint,
+          language: activeSession.language === 'fr' ? 'fr' : 'en',
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Tutor request failed.');
-      setMessages((prev) => [...prev, data.studentMessage, data.tutorMessage]);
-      setActiveSession(data.session);
-      if (data.learningProfile) setActiveProfile(data.learningProfile);
+
       if (data.tutorMessage?.citations?.length > 0) {
         setSelectedCitation(data.tutorMessage.citations[0]);
       }
+      if (data.learningProfile) setActiveProfile(data.learningProfile);
       setInput('');
-      await onRefresh();
+
+      if (data.rolledOver && data.nextSession) {
+        setRolloverNotice({
+          title: 'Session summarized',
+          message:
+            data.rolloverNotice ||
+            'Your previous conversation has been saved. Your tutor has retained your learning progress and started a new session.',
+          archivedSessionId: data.archivedSession?.id ?? activeSession.id,
+        });
+        await onRefresh();
+        setActiveSessionId(data.nextSession.id);
+      } else {
+        setMessages((prev) => [...prev, data.studentMessage, data.tutorMessage]);
+        setActiveSession(data.session);
+        if (data.rolloverError) {
+          setErrorMsg(data.rolloverError);
+        }
+        await onRefresh();
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Tutor response failed.');
     } finally {
@@ -325,123 +420,204 @@ export function TutorWorkspaceView({
     }
   };
 
-  const currentStageIndex = LEARNING_STAGES.findIndex((s) => s.key === (activeSession?.learningStage || 'diagnose'));
-
-  return (
-    <div className="h-[calc(100vh-112px)] min-h-[600px] grid grid-cols-1 lg:grid-cols-[230px_minmax(0,1fr)_275px] gap-4">
-      {/* Left Pane: Sessions List */}
-      <aside className="flex flex-col rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] overflow-hidden">
-        <div className="p-4 border-b border-[#E4E7EC] dark:border-[#222E3F] space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="font-serif text-base font-semibold text-[#0F172A] dark:text-white">
-              Sessions
-            </h2>
-            <button
-              type="button"
-              onClick={() => setShowComposer((p) => !p)}
-              aria-label="New tutoring session"
-              className="px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] inline-flex items-center gap-1 whitespace-nowrap"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              New
-            </button>
-          </div>
-          <div>
-            <label htmlFor="tutor-module-filter" className="block text-[11px] font-medium text-[#64748B] dark:text-[#94A3B8] mb-1">
-              Module
-            </label>
-            <select
-              id="tutor-module-filter"
-              value={selectedModuleFilter}
-              onChange={(e) => {
-                setSelectedModuleFilter(e.target.value);
-                setNewSubjectId(e.target.value);
-              }}
-              className="w-full px-2.5 py-1.5 text-xs rounded-md border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white"
-            >
-              <option value="">All modules</option>
-              {subjects.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name}
-                </option>
-              ))}
-            </select>
-          </div>
+  // STEP 1: Module Picker (No "All modules" option)
+  if (!selectedSubject) {
+    return (
+      <div className="space-y-8 max-w-4xl">
+        <div className="pb-5 border-b border-[#E4E7EC] dark:border-[#222E3F]">
+          <p className="text-xs font-medium text-[#64748B] dark:text-[#94A3B8] mb-1.5">
+            AI Tutor
+          </p>
+          <h1 className="font-serif text-3xl font-semibold text-[#0F172A] dark:text-white tracking-tight">
+            Choose a module to study
+          </h1>
+          <p className="text-sm text-[#475569] dark:text-[#94A3B8] mt-1">
+            Each module keeps its own starting level, course sources, and tutoring sessions.
+          </p>
         </div>
 
-        {showComposer && (
-          <form onSubmit={handleCreateSession} className="p-3.5 border-b border-[#E4E7EC] dark:border-[#222E3F] bg-[#F8F9FB] dark:bg-[#0C1118] space-y-2.5">
-            <input
-              required
-              value={newTitle}
-              onChange={(e) => setNewTitle(e.target.value)}
-              placeholder="Topic or concept to master…"
-              className="w-full px-2.5 py-1.5 text-xs rounded-md border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131B26] text-[#0F172A] dark:text-white"
-            />
-            <div className="grid grid-cols-2 gap-2">
-              <select
-                aria-label="Session mode"
-                value={newMode}
-                onChange={(e) => setNewMode(e.target.value as 'tutor' | 'rag_chat')}
-                className="px-2 py-1.5 text-xs rounded-md border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131B26] text-[#0F172A] dark:text-white"
-              >
-                <option value="tutor">Guided Tutor</option>
-                <option value="rag_chat">Course Q&amp;A</option>
-              </select>
-              <select
-                aria-label="Difficulty level"
-                value={newDifficulty}
-                onChange={(e) => setNewDifficulty(e.target.value as 'beginner' | 'intermediate' | 'exam_ready')}
-                className="px-2 py-1.5 text-xs rounded-md border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131B26] text-[#0F172A] dark:text-white"
-              >
-                <option value="beginner">Beginner</option>
-                <option value="intermediate">Intermediate</option>
-                <option value="exam_ready">Exam ready</option>
-              </select>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <select
-                aria-label="Subject"
-                value={newSubjectId}
-                onChange={(e) => setNewSubjectId(e.target.value)}
-                className="px-2 py-1.5 text-xs rounded-md border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131B26] text-[#0F172A] dark:text-white"
-              >
-                <option value="">All docs</option>
-                {subjects.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
-              <select
-                aria-label="Language"
-                value={newLang}
-                onChange={(e) => setNewLang(e.target.value as 'en' | 'fr')}
-                className="px-2 py-1.5 text-xs rounded-md border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131B26] text-[#0F172A] dark:text-white"
-              >
-                <option value="en">English</option>
-                <option value="fr">Français</option>
-              </select>
-            </div>
-            <button
-              type="submit"
-              className="w-full py-1.5 text-xs font-medium rounded-md bg-[#1E3A8A] text-white hover:bg-[#172E6E]"
-            >
-              Start session
-            </button>
-          </form>
+        {subjects.length === 0 ? (
+          <div className="p-8 rounded-xl bg-white dark:bg-[#131B26] border border-dashed border-[#CBD5E1] dark:border-[#334155] text-center space-y-2">
+            <BookOpen className="w-8 h-8 text-[#94A3B8] mx-auto" />
+            <p className="text-sm font-medium text-[#0F172A] dark:text-white">No modules yet</p>
+            <p className="text-xs text-[#64748B] dark:text-[#94A3B8]">
+              Add a module in My Courses first, then return here to start studying with your tutor.
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            {subjects.map((subj) => {
+              const sList = sessions.filter((s) => s.subjectId === subj.id);
+              const lvl = isDemoPreview
+                ? demoDeclaredLevels[subj.id] ?? subj.declaredLevel
+                : subj.declaredLevel;
+              const lvlLabel = getDeclaredLevelLabel(lvl);
+              return (
+                <button
+                  key={subj.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedSubjectId(subj.id);
+                    setEditingLevel(false);
+                    setRolloverNotice(null);
+                    setErrorMsg(null);
+                  }}
+                  className="p-5 rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] hover:border-[#1E3A8A] dark:hover:border-[#60A5FA] text-left transition-colors flex flex-col justify-between gap-4"
+                >
+                  <div>
+                    <p className="font-serif text-xl font-semibold text-[#0F172A] dark:text-white">
+                      {subj.name}
+                    </p>
+                    <p className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-1">
+                      {subj.code ? `${subj.code} · ` : ''}
+                      {sList.length} {sList.length === 1 ? 'session' : 'sessions'}
+                    </p>
+                  </div>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="text-[#475569] dark:text-[#CBD5E1]">
+                      {lvl ? `Level ${lvl}/5 · ${lvlLabel}` : 'Choose starting level'}
+                    </span>
+                    <ArrowRight className="w-4 h-4 text-[#1E3A8A] dark:text-[#60A5FA]" />
+                  </div>
+                </button>
+              );
+            })}
+          </div>
         )}
+      </div>
+    );
+  }
+
+  // STEP 2: One-time self-declared starting level (1–5), editable later manually
+  if (effectiveDeclaredLevel === null || editingLevel) {
+    return (
+      <div className="max-w-2xl space-y-6">
+        <button
+          type="button"
+          onClick={() => {
+            if (editingLevel && effectiveDeclaredLevel !== null) {
+              setEditingLevel(false);
+            } else {
+              setSelectedSubjectId(null);
+            }
+          }}
+          className="inline-flex items-center gap-1.5 text-xs font-medium text-[#64748B] hover:text-[#0F172A] dark:hover:text-white"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          {editingLevel && effectiveDeclaredLevel !== null ? 'Back to sessions' : 'Back to modules'}
+        </button>
+
+        <div className="p-6 sm:p-8 rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] space-y-6">
+          <div>
+            <p className="text-xs font-medium text-[#1E3A8A] dark:text-[#60A5FA] mb-1.5">
+              {selectedSubject.name}
+            </p>
+            <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#0F172A] dark:text-white leading-snug">
+              How would you rate your current level in this module?
+            </h1>
+            <p className="text-sm text-[#475569] dark:text-[#94A3B8] mt-2">
+              This helps your tutor pick the right starting pace. Your demonstrated mastery is tracked separately from your answers and is never overwritten automatically.
+            </p>
+          </div>
+
+          <div className="space-y-2.5">
+            {DECLARED_LEVEL_OPTIONS.map((opt) => {
+              const isCurrent = effectiveDeclaredLevel === opt.level;
+              return (
+                <button
+                  key={opt.level}
+                  type="button"
+                  disabled={savingLevel}
+                  onClick={() => void handleSaveDeclaredLevel(opt.level)}
+                  className={`w-full px-4 py-3.5 rounded-lg border text-left transition-colors flex items-center justify-between gap-3 disabled:opacity-60 ${
+                    isCurrent
+                      ? 'border-[#1E3A8A] bg-[#EFF6FF] dark:bg-[#1E3A8A]/25 text-[#1E3A8A] dark:text-[#93C5FD]'
+                      : 'border-[#E4E7EC] dark:border-[#222E3F] hover:border-[#1E3A8A] dark:hover:border-[#60A5FA] text-[#0F172A] dark:text-white'
+                  }`}
+                >
+                  <div className="flex items-center gap-3">
+                    <span className="w-7 h-7 rounded-md bg-[#F1F5F9] dark:bg-[#0C1118] font-mono text-sm font-semibold flex items-center justify-center shrink-0 text-[#0F172A] dark:text-white">
+                      {opt.level}
+                    </span>
+                    <span className="text-sm font-medium">{opt.label}</span>
+                  </div>
+                  <ArrowRight className="w-4 h-4 text-[#64748B] shrink-0" />
+                </button>
+              );
+            })}
+          </div>
+
+          {errorMsg && (
+            <p role="alert" className="text-xs text-[#B91C1C] dark:text-[#F87171]">
+              {errorMsg}
+            </p>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  // STEP 3: Module-specific Tutor Workspace
+  const isArchived = activeSession?.status === 'archived';
+  const currentStageIndex = LEARNING_STAGES.findIndex(
+    (s) => s.key === (activeSession?.learningStage || 'diagnose'),
+  );
+  const declaredLabel = getDeclaredLevelLabel(effectiveDeclaredLevel);
+
+  return (
+    <div className="h-[calc(100vh-112px)] min-h-[600px] grid grid-cols-1 lg:grid-cols-[240px_minmax(0,1fr)_275px] gap-4">
+      {/* Left Pane: Module-only Sessions */}
+      <aside className="flex flex-col rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] overflow-hidden">
+        <div className="p-4 border-b border-[#E4E7EC] dark:border-[#222E3F] space-y-3">
+          <button
+            type="button"
+            onClick={() => {
+              setSelectedSubjectId(null);
+              setRolloverNotice(null);
+            }}
+            className="inline-flex items-center gap-1 text-[11px] font-medium text-[#64748B] hover:text-[#0F172A] dark:hover:text-white"
+          >
+            <ArrowLeft className="w-3 h-3" />
+            All modules
+          </button>
+
+          <div>
+            <h2 className="font-serif text-base font-semibold text-[#0F172A] dark:text-white truncate">
+              {selectedSubject.name}
+            </h2>
+            <div className="flex items-center justify-between gap-2 mt-0.5 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+              <span>Level {effectiveDeclaredLevel}/5</span>
+              <button
+                type="button"
+                onClick={() => setEditingLevel(true)}
+                className="font-medium text-[#1E3A8A] dark:text-[#60A5FA] hover:underline"
+              >
+                Change level
+              </button>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={creatingSession}
+            onClick={() => void handleNewSession()}
+            className="w-full px-3 py-2 text-xs font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] inline-flex items-center justify-center gap-1.5 disabled:opacity-60"
+          >
+            {creatingSession ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
+            New session
+          </button>
+        </div>
 
         <div className="flex-1 overflow-y-auto divide-y divide-[#E4E7EC] dark:divide-[#222E3F]">
-          {filteredSessions.length === 0 ? (
+          {moduleSessions.length === 0 ? (
             <p className="p-4 text-xs text-[#64748B] dark:text-[#94A3B8]">
-              {selectedModuleFilter
-                ? 'No sessions for this module yet. Click New to start studying it.'
-                : 'Create a session to learn a concept step by step or ask cited questions about your courses.'}
+              No sessions for {selectedSubject.name} yet. Click New session to start.
             </p>
           ) : (
-            filteredSessions.map((s) => {
+            moduleSessions.map((s) => {
               const active = s.id === activeSessionId;
+              const archived = s.status === 'archived';
+              const displayLabel = s.title?.trim() || formatSessionLabel(s.sessionNumber);
               return (
                 <div
                   key={s.id}
@@ -454,18 +630,23 @@ export function TutorWorkspaceView({
                     onClick={() => setActiveSessionId(s.id)}
                     className="flex-1 text-left min-w-0"
                   >
-                    <p className={`text-sm font-medium truncate ${active ? 'text-[#1E3A8A] dark:text-[#93C5FD]' : 'text-[#0F172A] dark:text-white'}`}>
-                      {s.title}
+                    <p
+                      className={`text-sm font-medium truncate flex items-center gap-1.5 ${
+                        active ? 'text-[#1E3A8A] dark:text-[#93C5FD]' : 'text-[#0F172A] dark:text-white'
+                      }`}
+                    >
+                      {archived && <Archive className="w-3 h-3 shrink-0 opacity-70" />}
+                      <span className="truncate">{displayLabel}</span>
                     </p>
                     <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8] mt-0.5">
-                      {s.mode === 'rag_chat' ? 'Q&A' : 'Tutor'} · {s.learningStage} · {s.difficulty.replace('_', ' ')}
+                      {archived ? 'Saved summary · Read-only' : 'Active'}
                     </p>
                   </button>
-                  {!isDemoPreview && (
+                  {!isDemoPreview && !archived && (
                     <button
                       type="button"
                       onClick={() => void handleDeleteSession(s.id)}
-                      aria-label={`Delete session ${s.title}`}
+                      aria-label={`Delete ${displayLabel}`}
                       className="p-1 text-[#94A3B8] hover:text-[#B91C1C]"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -478,21 +659,57 @@ export function TutorWorkspaceView({
         </div>
       </aside>
 
-      {/* Center Pane: Structured Learning Loop & Chat */}
+      {/* Center Pane: Conversation */}
       <section className="flex flex-col rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] overflow-hidden min-w-0">
-        {/* Session Header + Pedagogical Loop Bar */}
+        {/* Session Header */}
         <div className="px-5 py-3.5 border-b border-[#E4E7EC] dark:border-[#222E3F] space-y-2.5">
-          <div className="flex items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="min-w-0">
               <h1 className="font-serif text-lg font-semibold text-[#0F172A] dark:text-white truncate">
-                {activeSession ? activeSession.title : 'AI Personal Tutor'}
+                {activeSession
+                  ? activeSession.title || formatSessionLabel(activeSession.sessionNumber)
+                  : selectedSubject.name}
               </h1>
               {activeSession && (
                 <p className="text-xs text-[#64748B] dark:text-[#94A3B8]">
-                  {activeSession.mode === 'rag_chat' ? 'Source-grounded Q&A' : 'Guided pedagogical loop'} · {activeSession.difficulty.replace('_', ' ')} · {activeSession.language === 'fr' ? 'Français' : 'English'}
+                  {isArchived ? 'Archived session (read-only)' : activeSession.mode === 'rag_chat' ? 'Course Q&A' : 'Guided tutor'}
+                  {' · '}
+                  {activeSession.language === 'fr' ? 'Français' : 'English'}
                 </p>
               )}
             </div>
+
+            {activeSession && !isArchived && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <select
+                  aria-label="Tutor mode"
+                  value={activeSession.mode}
+                  onChange={(e) =>
+                    void handleUpdateSessionOptions({
+                      mode: e.target.value as 'tutor' | 'rag_chat',
+                    })
+                  }
+                  className="px-2 py-1 text-[11px] rounded border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white"
+                >
+                  <option value="tutor">Guided Tutor</option>
+                  <option value="rag_chat">Course Q&amp;A</option>
+                </select>
+                <select
+                  aria-label="Session language"
+                  value={activeSession.language === 'fr' ? 'fr' : 'en'}
+                  onChange={(e) =>
+                    void handleUpdateSessionOptions({
+                      language: e.target.value as 'en' | 'fr',
+                    })
+                  }
+                  className="px-2 py-1 text-[11px] rounded border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white"
+                >
+                  <option value="en">EN</option>
+                  <option value="fr">FR</option>
+                </select>
+              </div>
+            )}
+
             {!aiConfigured && !isDemoPreview && (
               <span className="text-xs text-[#B45309] dark:text-[#FBBF24] shrink-0">
                 AI key missing
@@ -500,7 +717,7 @@ export function TutorWorkspaceView({
             )}
           </div>
 
-          {activeSession?.mode === 'tutor' && (
+          {activeSession?.mode === 'tutor' && !isArchived && (
             <div className="flex flex-wrap items-center gap-1" aria-label="Learning loop progress">
               {LEARNING_STAGES.map((stage, idx) => {
                 const isCurrent = idx === currentStageIndex;
@@ -524,6 +741,54 @@ export function TutorWorkspaceView({
           )}
         </div>
 
+        {/* Rollover Notification Banner */}
+        {rolloverNotice && (
+          <div
+            role="status"
+            className="mx-5 mt-3 p-3.5 rounded-lg bg-[#EFF6FF] dark:bg-[#172554]/40 border border-[#BFDBFE] dark:border-[#1E3A8A] flex items-start justify-between gap-3 text-xs text-[#1E3A8A] dark:text-[#BFDBFE]"
+          >
+            <div>
+              <p className="font-semibold">{rolloverNotice.title}</p>
+              <p className="mt-0.5">{rolloverNotice.message}</p>
+              {rolloverNotice.archivedSessionId && (
+                <button
+                  type="button"
+                  onClick={() => setActiveSessionId(rolloverNotice.archivedSessionId!)}
+                  className="mt-1.5 font-semibold underline"
+                >
+                  View saved conversation
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              aria-label="Dismiss notification"
+              onClick={() => setRolloverNotice(null)}
+              className="p-0.5 hover:opacity-75"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Archived Read-only Banner */}
+        {activeSession && isArchived && (
+          <div className="mx-5 mt-3 p-3 rounded-lg bg-[#F8F9FB] dark:bg-[#0C1118] border border-[#E4E7EC] dark:border-[#222E3F] flex flex-wrap items-center justify-between gap-2 text-xs text-[#475569] dark:text-[#CBD5E1]">
+            <span>
+              This conversation has been summarized and saved as read-only history.
+            </span>
+            {activeModuleSession && (
+              <button
+                type="button"
+                onClick={() => setActiveSessionId(activeModuleSession.id)}
+                className="font-semibold text-[#1E3A8A] dark:text-[#60A5FA] hover:underline"
+              >
+                Continue active session
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Messages Stream */}
         <div className="flex-1 overflow-y-auto px-5 py-5 space-y-5">
           {loadingSession ? (
@@ -532,13 +797,31 @@ export function TutorWorkspaceView({
               Loading session…
             </div>
           ) : !activeSession ? (
-            <div className="flex flex-col items-center justify-center h-full text-center px-6">
-              <BookOpen className="w-10 h-10 text-[#94A3B8] mb-3" />
-              <p className="font-serif text-lg font-medium text-[#0F172A] dark:text-white mb-1">
-                Start a progressive tutoring session
+            <div className="flex flex-col items-center justify-center h-full text-center px-6 space-y-3">
+              <BookOpen className="w-10 h-10 text-[#94A3B8]" />
+              <p className="font-serif text-lg font-medium text-[#0F172A] dark:text-white">
+                Ready to study {selectedSubject.name}
               </p>
               <p className="text-sm text-[#64748B] dark:text-[#94A3B8] max-w-sm">
-                Pick a concept from your uploaded courses. Your tutor will check prerequisites, explain one idea at a time, give hints before solutions, and verify mastery.
+                Start a session to ask questions, walk through your lessons step by step, or practice with guided hints.
+              </p>
+              <button
+                type="button"
+                disabled={creatingSession}
+                onClick={() => void handleNewSession()}
+                className="px-5 py-2.5 text-sm font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] inline-flex items-center gap-2 disabled:opacity-60"
+              >
+                <Plus className="w-4 h-4" />
+                Start Session 1
+              </button>
+            </div>
+          ) : messages.length === 0 ? (
+            <div className="flex flex-col items-center justify-center h-full text-center px-6 space-y-2">
+              <p className="font-serif text-lg font-medium text-[#0F172A] dark:text-white">
+                {activeSession.title || formatSessionLabel(activeSession.sessionNumber)}
+              </p>
+              <p className="text-sm text-[#64748B] dark:text-[#94A3B8] max-w-sm">
+                Ask anything about {selectedSubject.name}, paste an exercise you are stuck on, or ask where to begin.
               </p>
             </div>
           ) : (
@@ -601,7 +884,6 @@ export function TutorWorkspaceView({
                       <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
                     </div>
 
-                    {/* Citations row */}
                     {msg.citations.length > 0 && (
                       <div className="pt-2 border-t border-[#E4E7EC] dark:border-[#222E3F] flex flex-wrap gap-2">
                         {msg.citations.map((cite, idx) => (
@@ -621,7 +903,6 @@ export function TutorWorkspaceView({
                       </div>
                     )}
 
-                    {/* Hint before solution disclosure */}
                     {msg.hintText && (
                       <div>
                         <button
@@ -673,20 +954,22 @@ export function TutorWorkspaceView({
               type="text"
               value={input}
               onChange={(e) => setInput(e.target.value)}
-              disabled={!activeSession || sending}
+              disabled={!activeSession || isArchived || sending}
               placeholder={
-                activeSession
-                  ? 'Type your answer, reasoning, or question…'
-                  : 'Select or create a session to begin…'
+                isArchived
+                  ? 'Archived session is read-only'
+                  : activeSession
+                    ? 'Type your answer, reasoning, or question…'
+                    : 'Start a session to begin…'
               }
               className="flex-1 px-3.5 py-2.5 text-sm rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131B26] text-[#0F172A] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#1E3A8A] disabled:opacity-60"
             />
             <button
               type="button"
               onClick={() => void toggleRecording()}
-              disabled={!activeSession || transcribing}
+              disabled={!activeSession || isArchived || transcribing}
               aria-label={recording ? 'Stop voice recording' : 'Record voice question'}
-              className={`p-2.5 rounded-lg border transition-colors shrink-0 ${
+              className={`p-2.5 rounded-lg border transition-colors shrink-0 disabled:opacity-50 ${
                 recording
                   ? 'bg-[#DC2626] border-[#DC2626] text-white'
                   : 'border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131B26] text-[#475569] dark:text-[#CBD5E1] hover:text-[#1E3A8A]'
@@ -702,7 +985,7 @@ export function TutorWorkspaceView({
             </button>
             <button
               type="submit"
-              disabled={!activeSession || sending || !input.trim()}
+              disabled={!activeSession || isArchived || sending || !input.trim()}
               aria-label="Send message"
               className="px-4 py-2.5 text-sm font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] disabled:opacity-50 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
@@ -710,7 +993,7 @@ export function TutorWorkspaceView({
               Send
             </button>
           </div>
-          {activeSession?.mode === 'tutor' && (
+          {activeSession?.mode === 'tutor' && !isArchived && (
             <div className="flex items-center justify-between text-xs text-[#64748B] dark:text-[#94A3B8]">
               <span>Active reasoning mode — hints precede full solutions</span>
               <button
@@ -727,7 +1010,7 @@ export function TutorWorkspaceView({
         </form>
       </section>
 
-      {/* Right Pane: Sources & 3-Layer Memory Inspector */}
+      {/* Right Pane: Sources & Memory Inspector */}
       <aside className="flex flex-col rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] overflow-hidden min-w-0">
         <div className="px-4 pt-3 border-b border-[#E4E7EC] dark:border-[#222E3F] flex items-center gap-5">
           <button
@@ -785,12 +1068,41 @@ export function TutorWorkspaceView({
             )
           ) : (
             <div className="space-y-5 text-xs">
+              {/* Self-declared starting level (separate from AI mastery) */}
+              <div className="pb-4 border-b border-[#E4E7EC] dark:border-[#222E3F]">
+                <div className="flex items-center justify-between gap-2 mb-1">
+                  <h3 className="font-semibold text-[#0F172A] dark:text-white">
+                    Declared level
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setEditingLevel(true)}
+                    className="text-[11px] font-medium text-[#1E3A8A] dark:text-[#60A5FA] hover:underline"
+                  >
+                    Change
+                  </button>
+                </div>
+                <p className="text-[#475569] dark:text-[#CBD5E1]">
+                  Level {effectiveDeclaredLevel}/5 · {declaredLabel}
+                </p>
+                <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8] mt-1">
+                  Your self-reported starting point. Never overwritten by AI evaluations.
+                </p>
+              </div>
+
               <div>
                 <h3 className="font-semibold text-[#0F172A] dark:text-white mb-2">
-                  Session memory (Layer 2)
+                  Session summary (Layer 2)
                 </h3>
                 {activeSession?.sessionMemory ? (
                   <div className="space-y-3 text-[#475569] dark:text-[#CBD5E1]">
+                    {activeSession.sessionMemory.explainedConcepts &&
+                      activeSession.sessionMemory.explainedConcepts.length > 0 && (
+                        <div>
+                          <p className="font-medium text-[#0F172A] dark:text-white">Explained</p>
+                          <p className="mt-0.5">{activeSession.sessionMemory.explainedConcepts.join(', ')}</p>
+                        </div>
+                      )}
                     <div>
                       <p className="font-medium text-[#0F172A] dark:text-white">Demonstrated understood</p>
                       <p className="mt-0.5">{activeSession.sessionMemory.understoodConcepts.join(', ') || 'None confirmed yet'}</p>
@@ -808,14 +1120,14 @@ export function TutorWorkspaceView({
                   </div>
                 ) : (
                   <p className="text-[#64748B] dark:text-[#94A3B8]">
-                    Structured summary updates automatically after longer exchanges while keeping full chat history intact.
+                    Automatically saved after 20 messages when a new session begins. Full chat history is always preserved.
                   </p>
                 )}
               </div>
 
               <div className="pt-4 border-t border-[#E4E7EC] dark:border-[#222E3F]">
                 <h3 className="font-semibold text-[#0F172A] dark:text-white mb-2">
-                  Module learning profile (Layer 3)
+                  Demonstrated mastery (Layer 3)
                 </h3>
                 {activeProfile ? (
                   <div className="space-y-3 text-[#475569] dark:text-[#CBD5E1]">
@@ -836,7 +1148,7 @@ export function TutorWorkspaceView({
                   </div>
                 ) : (
                   <p className="text-[#64748B] dark:text-[#94A3B8]">
-                    Built from your actual answers and quizzes inside this module.
+                    Built strictly from your actual answers and quizzes inside this module.
                   </p>
                 )}
               </div>

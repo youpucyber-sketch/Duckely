@@ -1,5 +1,6 @@
 import { ArrowRight, BookOpen, MessageSquare, Layers, AlertCircle } from 'lucide-react';
 import type { NavTab, WorkspacePayload } from '../shared/sampleWorkspace.ts';
+import { shouldShowDocumentWarning } from '../utils/documentReview.ts';
 
 interface DashboardViewProps {
   workspace: WorkspacePayload;
@@ -21,11 +22,7 @@ export function DashboardView({
   const weakConcepts = workspace.concepts.filter(
     (c) => c.masteryStatus === 'emerging' || (c.masteryScore !== null && c.masteryScore < 60),
   );
-  const docsToReview = workspace.documents.filter(
-    (d) =>
-      d.classificationNeedsReview ||
-      Boolean(d.aiClassification && d.aiClassification.outcome !== 'relevant'),
-  );
+  const docsToReview = workspace.documents.filter((d) => shouldShowDocumentWarning(d));
 
   // Pull real next actions recorded in Layer 3 persistent student learning profiles
   const profileNextActions = (workspace.learningProfiles || []).filter(

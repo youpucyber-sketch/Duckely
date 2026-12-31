@@ -49,6 +49,7 @@ import {
   formatMemoryForTutorPrompt,
   getStudentLearningProfile,
   maybeCompressSessionMemory,
+  summarizeFullSessionForRollover,
   updateProfileFromEvaluation,
 } from './src/server/memory.ts';
 import {
@@ -76,7 +77,13 @@ import {
   transcribeAudioBuffer,
 } from './src/server/gemini.ts';
 import { heuristicClassifyDocument } from './src/utils/classify.ts';
-import { validatePublicMoodleUrl } from './src/utils/memoryLogic.ts';
+import { formatAiOperationError } from './src/utils/aiModels.ts';
+import {
+  declaredLevelToInitialDifficulty,
+  formatSessionLabel,
+  shouldRolloverSession,
+  validatePublicMoodleUrl,
+} from './src/utils/memoryLogic.ts';
 import { chunkDocumentText, hybridRetrieve } from './src/utils/rag.ts';
 import { reviewFlashcardSM2, type SM2Quality } from './src/utils/sm2.ts';
 
@@ -201,7 +208,7 @@ app.post('/api/onboarding/complete', requireAuth, async (req: AuthRequest, res: 
   }
 });
 
-// Optional timetable upload during manual onboarding (extracts candidate modules for student confirmation)
+// Optional timetable upload during manual onboarding (extracts structured modules vs categories for student confirmation)
 app.post('/api/onboarding/timetable', requireAuth, upload.single('file'), async (req: AuthRequest, res: Response) => {
   try {
     const userId = await ensureDbUser(req);
@@ -222,15 +229,27 @@ app.post('/api/onboarding/timetable', requireAuth, upload.single('file'), async 
       });
       return;
     }
-    const modules = await extractModulesFromTimetable(extracted.fullText);
+    const existingRows = await db
+      .select({ name: subjects.name })
+      .from(subjects)
+      .where(eq(subjects.userId, userId));
+    const result = await extractModulesFromTimetable(
+      extracted.pages,
+      existingRows.map((r) => r.name),
+    );
     await logAiUsage({
       userId,
       service: 'gemini_light',
       model: AI_CONFIG.geminiLightModel,
-      promptTokens: Math.ceil(extracted.fullText.slice(0, 8000).length / 4),
-      completionTokens: Math.ceil(JSON.stringify(modules).length / 4),
+      promptTokens: Math.ceil(extracted.fullText.slice(0, 14000).length / 4),
+      completionTokens: Math.ceil(JSON.stringify(result).length / 4),
     });
-    res.json({ modules, wordCount: extracted.wordCount });
+    res.json({
+      modules: result.modules,
+      categories: result.categories,
+      excludedMetadataCount: result.excludedMetadataCount,
+      wordCount: extracted.wordCount,
+    });
   } catch (err) {
     handleError(res, err, 'Failed to parse timetable');
   }
@@ -290,6 +309,41 @@ app.patch('/api/subjects/:id', requireAuth, async (req: AuthRequest, res: Respon
     res.json({ subject: updated });
   } catch (err) {
     handleError(res, err, 'Failed to update module');
+  }
+});
+
+// Persist student's self-declared starting level (1-5) for a module.
+// Stored separately from demonstrated AI mastery and NEVER overwritten automatically.
+app.post('/api/subjects/:id/declared-level', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = await ensureDbUser(req);
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Invalid module ID' });
+      return;
+    }
+    const parsed = z
+      .object({
+        declaredLevel: z.number().int().min(1).max(5),
+      })
+      .parse(req.body);
+
+    const [updated] = await db
+      .update(subjects)
+      .set({
+        declaredLevel: parsed.declaredLevel,
+        declaredLevelUpdatedAt: new Date(),
+      })
+      .where(and(eq(subjects.id, id), eq(subjects.userId, userId)))
+      .returning();
+
+    if (!updated) {
+      res.status(404).json({ error: 'Module not found' });
+      return;
+    }
+    res.json({ subject: updated });
+  } catch (err) {
+    handleError(res, err, 'Failed to save declared level');
   }
 });
 
@@ -385,11 +439,14 @@ app.post('/api/documents/upload', requireAuth, upload.array('files', 8), async (
           }
         }
 
-        // Structured document verification via OpenRouter Jev 1.16 Decisions API (or honest local fallback)
+        // Structured document verification via OpenRouter Jev 1.16 Decisions API (multi-page sample)
+        const cleanTitle = file.originalname.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim().slice(0, 140);
         const jevResult = await classifyDocumentWithJev({
           userId,
           filename: file.originalname,
+          displayTitle: cleanTitle,
           textSample: extracted.fullText,
+          pages: extracted.pages,
           contentHash: extracted.contentHash,
           localDocType: classification.docType,
           moduleId: targetSubject?.id ?? null,
@@ -400,7 +457,7 @@ app.post('/api/documents/upload', requireAuth, upload.array('files', 8), async (
         });
 
         const shouldStoreOriginal = file.buffer.length <= AI_CONFIG.maxStoredFileBytes;
-        const cleanTitle = file.originalname.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim().slice(0, 140);
+        const initialReviewState = jevResult.needsReview ? 'pending_review' : 'accepted';
 
         const [docRow] = await db
           .insert(documents)
@@ -418,6 +475,7 @@ app.post('/api/documents/upload', requireAuth, upload.array('files', 8), async (
               jevResult.moduleRelevanceProbability ??
               classification.confidence,
             classificationNeedsReview: jevResult.needsReview,
+            reviewState: initialReviewState,
             aiClassification: jevResult,
             classificationCacheKey: jevResult.cacheKey,
             hasOriginalFile: shouldStoreOriginal,
@@ -562,6 +620,7 @@ const updateDocSchema = z.object({
   chapter: z.string().trim().max(120).optional(),
   academicYear: z.string().trim().max(40).optional(),
   classificationNeedsReview: z.boolean().optional(),
+  reviewState: z.enum(['pending_review', 'accepted', 'moved']).optional(),
 });
 
 app.patch('/api/documents/:id', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -573,6 +632,16 @@ app.patch('/api/documents/:id', requireAuth, async (req: AuthRequest, res: Respo
       return;
     }
     const parsed = updateDocSchema.parse(req.body);
+
+    const [existing] = await db
+      .select()
+      .from(documents)
+      .where(and(eq(documents.id, id), eq(documents.userId, userId)))
+      .limit(1);
+    if (!existing) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
 
     if (parsed.subjectId) {
       const owns = await db
@@ -586,27 +655,51 @@ app.patch('/api/documents/:id', requireAuth, async (req: AuthRequest, res: Respo
       }
     }
 
+    const didMove =
+      (parsed.subjectId !== undefined && parsed.subjectId !== existing.subjectId) ||
+      (parsed.section !== undefined && parsed.section !== existing.section);
+
+    // Separate student verification decision from original AI diagnostic (never mutate aiClassification!)
+    let nextReviewState = existing.reviewState || 'pending_review';
+    let nextNeedsReview = existing.classificationNeedsReview;
+
+    if (parsed.reviewState) {
+      nextReviewState = parsed.reviewState;
+      nextNeedsReview = parsed.reviewState === 'pending_review';
+    } else if (didMove) {
+      nextReviewState = 'moved';
+      nextNeedsReview = false;
+    } else if (parsed.classificationNeedsReview === false) {
+      nextReviewState = 'accepted';
+      nextNeedsReview = false;
+    } else if (parsed.classificationNeedsReview === true) {
+      nextReviewState = 'pending_review';
+      nextNeedsReview = true;
+    }
+
     const [updated] = await db
       .update(documents)
       .set({
-        ...parsed,
-        classificationNeedsReview: parsed.classificationNeedsReview ?? false,
+        ...(parsed.subjectId !== undefined ? { subjectId: parsed.subjectId } : {}),
+        ...(parsed.displayTitle !== undefined ? { displayTitle: parsed.displayTitle } : {}),
+        ...(parsed.section !== undefined ? { section: parsed.section } : {}),
+        ...(parsed.docType !== undefined ? { docType: parsed.docType } : {}),
+        ...(parsed.chapter !== undefined ? { chapter: parsed.chapter } : {}),
+        ...(parsed.academicYear !== undefined ? { academicYear: parsed.academicYear } : {}),
+        reviewState: nextReviewState,
+        classificationNeedsReview: nextNeedsReview,
         updatedAt: new Date(),
       })
       .where(and(eq(documents.id, id), eq(documents.userId, userId)))
       .returning();
 
-    if (!updated) {
-      res.status(404).json({ error: 'Document not found' });
-      return;
-    }
     res.json({ document: updated });
   } catch (err) {
     handleError(res, err, 'Failed to update document');
   }
 });
 
-// Re-run Jev 1.16 verification explicitly (cached by contentHash + module context)
+// Re-run Jev 1.16 verification explicitly (bypasses stale cache on manual Re-check and resets reviewState)
 app.post('/api/documents/:id/reclassify', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const userId = await ensureDbUser(req);
@@ -638,6 +731,7 @@ app.post('/api/documents/:id/reclassify', requireAuth, async (req: AuthRequest, 
     const jevResult = await classifyDocumentWithJev({
       userId,
       filename: doc.originalFilename,
+      displayTitle: doc.displayTitle || undefined,
       textSample: doc.extractedText,
       contentHash: doc.contentHash,
       localDocType: doc.docType as never,
@@ -647,7 +741,10 @@ app.post('/api/documents/:id/reclassify', requireAuth, async (req: AuthRequest, 
       moduleDescription: subj?.description,
       currentSection: (doc.section === 'exercises' ? 'exercises' : 'lessons') as DocumentSection,
       cachedClassification: doc.aiClassification,
+      forceRefresh: true,
     });
+
+    const nextReviewState = jevResult.needsReview ? 'pending_review' : 'accepted';
 
     const [updated] = await db
       .update(documents)
@@ -655,6 +752,7 @@ app.post('/api/documents/:id/reclassify', requireAuth, async (req: AuthRequest, 
         aiClassification: jevResult,
         classificationCacheKey: jevResult.cacheKey,
         classificationNeedsReview: jevResult.needsReview,
+        reviewState: nextReviewState,
         updatedAt: new Date(),
       })
       .where(and(eq(documents.id, id), eq(documents.userId, userId)))
@@ -709,30 +807,59 @@ app.post('/api/rag/search', requireAuth, async (req: AuthRequest, res: Response)
   }
 });
 
-// Tutor sessions
+// Tutor sessions (module-first with automatic readable numbering "Session 1", "Session 2", ...)
 app.post('/api/tutor/sessions', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const userId = await ensureDbUser(req);
     const parsed = z
       .object({
         subjectId: z.number().int().nullable().optional(),
-        title: z.string().trim().min(1).max(140),
+        title: z.string().trim().min(1).max(140).optional(),
         mode: z.enum(['tutor', 'rag_chat']).optional().default('tutor'),
-        difficulty: z.enum(['beginner', 'intermediate', 'exam_ready']).optional().default('beginner'),
+        difficulty: z.enum(['beginner', 'intermediate', 'exam_ready']).optional(),
         language: z.enum(['en', 'fr']).optional().default('en'),
       })
       .parse(req.body);
+
+    let initialDifficulty: 'beginner' | 'intermediate' | 'exam_ready' = parsed.difficulty ?? 'beginner';
+    let nextSessionNumber = 1;
+
+    if (parsed.subjectId) {
+      const [subj] = await db
+        .select({ id: subjects.id, declaredLevel: subjects.declaredLevel })
+        .from(subjects)
+        .where(and(eq(subjects.id, parsed.subjectId), eq(subjects.userId, userId)))
+        .limit(1);
+      if (!subj) {
+        res.status(404).json({ error: 'Selected module not found.' });
+        return;
+      }
+      if (!parsed.difficulty && subj.declaredLevel) {
+        initialDifficulty = declaredLevelToInitialDifficulty(subj.declaredLevel);
+      }
+
+      const existingSessions = await db
+        .select({ sessionNumber: tutorSessions.sessionNumber })
+        .from(tutorSessions)
+        .where(and(eq(tutorSessions.userId, userId), eq(tutorSessions.subjectId, parsed.subjectId)));
+      const maxNum = existingSessions.reduce((m, s) => Math.max(m, s.sessionNumber || 0), 0);
+      nextSessionNumber = Math.max(maxNum + 1, existingSessions.length + 1);
+    }
+
+    const sessionTitle = parsed.title?.trim() || formatSessionLabel(nextSessionNumber);
 
     const [created] = await db
       .insert(tutorSessions)
       .values({
         userId,
         subjectId: parsed.subjectId ?? null,
-        title: parsed.title,
+        title: sessionTitle,
         mode: parsed.mode,
-        difficulty: parsed.difficulty,
+        difficulty: initialDifficulty,
         language: parsed.language,
         learningStage: parsed.mode === 'tutor' ? 'diagnose' : 'explain',
+        status: 'active',
+        sessionNumber: nextSessionNumber,
       })
       .returning();
 
@@ -762,6 +889,31 @@ app.get('/api/tutor/sessions/:id', requireAuth, async (req: AuthRequest, res: Re
   }
 });
 
+app.patch('/api/tutor/sessions/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = await ensureDbUser(req);
+    const id = Number(req.params.id);
+    const parsed = z
+      .object({
+        mode: z.enum(['tutor', 'rag_chat']).optional(),
+        language: z.enum(['en', 'fr']).optional(),
+      })
+      .parse(req.body);
+    const [updated] = await db
+      .update(tutorSessions)
+      .set({ ...parsed, updatedAt: new Date() })
+      .where(and(eq(tutorSessions.id, id), eq(tutorSessions.userId, userId)))
+      .returning();
+    if (!updated) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+    res.json({ session: updated });
+  } catch (err) {
+    handleError(res, err, 'Failed to update session');
+  }
+});
+
 app.delete('/api/tutor/sessions/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const userId = await ensureDbUser(req);
@@ -775,7 +927,7 @@ app.delete('/api/tutor/sessions/:id', requireAuth, async (req: AuthRequest, res:
   }
 });
 
-// Send message in AI Tutor with 3-Layer Memory (Layer 1 recent messages, Layer 2 session summary, Layer 3 learning profile)
+// Send message in AI Tutor with 3-Layer Memory & Automatic 20-Message Session Rollover
 app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const userId = await ensureDbUser(req);
@@ -794,14 +946,26 @@ app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest
       return;
     }
 
+    if (sessionData.status === 'archived') {
+      res.status(409).json({
+        error: 'This session has been summarized and saved. Continue in the newer active session.',
+        code: 'SESSION_ARCHIVED',
+      });
+      return;
+    }
+
     let subjectName = 'General Studies';
+    let declaredLevel: number | null = null;
     if (sessionData.subjectId) {
       const [subj] = await db
-        .select({ name: subjects.name })
+        .select({ name: subjects.name, declaredLevel: subjects.declaredLevel })
         .from(subjects)
         .where(and(eq(subjects.id, sessionData.subjectId), eq(subjects.userId, userId)))
         .limit(1);
-      if (subj) subjectName = subj.name;
+      if (subj) {
+        subjectName = subj.name;
+        declaredLevel = subj.declaredLevel ?? null;
+      }
     }
 
     const [studentMsg] = await db
@@ -818,33 +982,41 @@ app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest
       .returning();
 
     const candidateChunks = await getRetrievableChunksForUser(userId, sessionData.subjectId);
-    const [qEmb] = await embedTexts([`${parsed.message} ${sessionData.title}`]);
+    const [qEmb] = await embedTexts([`${parsed.message} ${subjectName}`]);
     const retrieved = hybridRetrieve(parsed.message, qEmb ?? null, candidateChunks, 5);
 
-    // Load Layer 2 & Layer 3 memory context
+    // Load Layer 2 & Layer 3 memory context + student's self-declared level (separate from demonstrated mastery)
     const learningProfile = await getStudentLearningProfile(userId, sessionData.subjectId);
     const memoryContext = formatMemoryForTutorPrompt({
       sessionMemory: sessionData.sessionMemory ?? null,
       learningProfile,
+      declaredLevel,
     });
 
-    const turn = await runTutorTurn({
-      mode: sessionData.mode as 'tutor' | 'rag_chat',
-      currentStage: sessionData.learningStage as never,
-      difficulty: sessionData.difficulty as 'beginner' | 'intermediate' | 'exam_ready',
-      language: parsed.language || sessionData.language || 'en',
-      subjectName,
-      conceptName: sessionData.title,
-      history: sessionData.messages.map((m) => ({
-        role: m.role as 'student' | 'tutor',
-        content: m.content,
-        stage: m.stage,
-      })),
-      studentMessage: parsed.message,
-      retrievedChunks: retrieved,
-      requestHint: parsed.requestHint,
-      memoryContext,
-    });
+    let turn;
+    try {
+      turn = await runTutorTurn({
+        mode: sessionData.mode as 'tutor' | 'rag_chat',
+        currentStage: sessionData.learningStage as never,
+        difficulty: sessionData.difficulty as 'beginner' | 'intermediate' | 'exam_ready',
+        language: parsed.language || sessionData.language || 'en',
+        subjectName,
+        conceptName: sessionData.title.startsWith('Session ') ? subjectName : sessionData.title,
+        history: sessionData.messages.map((m) => ({
+          role: m.role as 'student' | 'tutor',
+          content: m.content,
+          stage: m.stage,
+        })),
+        studentMessage: parsed.message,
+        retrievedChunks: retrieved,
+        requestHint: parsed.requestHint,
+        memoryContext,
+        declaredLevel,
+      });
+    } catch (aiErr) {
+      res.status(502).json({ error: formatAiOperationError('Tutor response', aiErr) });
+      return;
+    }
 
     const [tutorMsg] = await db
       .insert(tutorMessages)
@@ -861,41 +1033,38 @@ app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest
       })
       .returning();
 
-    // Log rough token estimate for usage visibility
     await logAiUsage({
       userId,
       service: 'gemini_tutor',
       model: AI_CONFIG.geminiTutorModel,
-      promptTokens: Math.ceil((parsed.message.length + memoryContext.length + retrieved.reduce((s, c) => s + c.content.length, 0)) / 4),
+      promptTokens: Math.ceil(
+        (parsed.message.length +
+          memoryContext.length +
+          retrieved.reduce((s, c) => s + c.content.length, 0)) /
+          4,
+      ),
       completionTokens: Math.ceil(turn.content.length / 4),
     });
 
     // Update mastery evidence & Layer 3 profile honestly when tutor evaluates an actual student answer
+    // (NEVER modifies subject.declaredLevel!)
     let updatedConcept = null;
     if (turn.evaluation && turn.evaluation.verdict !== 'insufficient_answer' && sessionData.subjectId) {
       updatedConcept = await recordConceptEvidence(
         userId,
         sessionData.subjectId,
-        turn.conceptName || sessionData.title,
+        turn.conceptName || subjectName,
         '',
         turn.evaluation.verdict === 'correct',
       );
       await updateProfileFromEvaluation({
         userId,
         subjectId: sessionData.subjectId,
-        conceptName: turn.conceptName || sessionData.title,
+        conceptName: turn.conceptName || subjectName,
         verdict: turn.evaluation.verdict,
         misconception: turn.evaluation.misconception,
       });
     }
-
-    // Trigger Layer 2 structured memory summarization when threshold crossed (preserves raw messages!)
-    const updatedMemory = await maybeCompressSessionMemory({
-      userId,
-      sessionId,
-      subjectId: sessionData.subjectId,
-      moduleName: subjectName,
-    });
 
     const [updatedSession] = await db
       .update(tutorSessions)
@@ -908,6 +1077,34 @@ app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest
       .where(and(eq(tutorSessions.id, sessionId), eq(tutorSessions.userId, userId)))
       .returning();
 
+    // Count persisted messages (existing + studentMsg + tutorMsg)
+    const totalPersistedMessages = sessionData.messages.length + 2;
+    let rolloverResult = null;
+    let safeguardMemory = null;
+
+    if (
+      shouldRolloverSession({
+        totalPersistedMessages,
+        messageThreshold: AI_CONFIG.sessionRolloverMessageThreshold,
+        sessionStatus: updatedSession.status,
+      })
+    ) {
+      rolloverResult = await summarizeFullSessionForRollover({
+        userId,
+        sessionId,
+        subjectId: sessionData.subjectId,
+        moduleName: subjectName,
+      });
+    } else {
+      // Internal context-size safeguard only (does not archive/switch session prematurely)
+      safeguardMemory = await maybeCompressSessionMemory({
+        userId,
+        sessionId,
+        subjectId: sessionData.subjectId,
+        moduleName: subjectName,
+      });
+    }
+
     const refreshedProfile = await getStudentLearningProfile(userId, sessionData.subjectId);
 
     res.json({
@@ -915,8 +1112,17 @@ app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest
       tutorMessage: tutorMsg,
       session: {
         ...updatedSession,
-        sessionMemory: updatedMemory ?? updatedSession.sessionMemory,
+        ...(rolloverResult?.archivedSession ? rolloverResult.archivedSession : {}),
+        sessionMemory:
+          rolloverResult?.summary ?? safeguardMemory ?? updatedSession.sessionMemory,
       },
+      rolledOver: Boolean(rolloverResult?.rolledOver),
+      archivedSession: rolloverResult?.archivedSession ?? null,
+      nextSession: rolloverResult?.nextSession
+        ? { ...rolloverResult.nextSession, messages: [] }
+        : null,
+      rolloverNotice: rolloverResult?.notice ?? null,
+      rolloverError: rolloverResult?.error ?? null,
       learningProfile: refreshedProfile,
       updatedConcept,
       retrievedCount: retrieved.length,

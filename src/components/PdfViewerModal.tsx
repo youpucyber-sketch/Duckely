@@ -13,9 +13,10 @@ import {
   ZoomOut,
   Check,
 } from 'lucide-react';
-import type { DocumentSection } from '../db/schema.ts';
+import type { DocumentReviewState, DocumentSection } from '../db/schema.ts';
 import type { DocumentRecord, SubjectRecord } from '../shared/sampleWorkspace.ts';
 import { authFetch } from '../lib/firebase.ts';
+import { shouldShowDocumentWarning } from '../utils/documentReview.ts';
 
 interface PdfViewerModalProps {
   doc: DocumentRecord;
@@ -27,6 +28,7 @@ interface PdfViewerModalProps {
     subjectId?: number | null;
     section?: DocumentSection;
     classificationNeedsReview?: boolean;
+    reviewState?: DocumentReviewState;
   }) => Promise<void>;
   onDelete: (docId: number) => Promise<void>;
   onReclassify: (docId: number) => Promise<void>;
@@ -174,12 +176,13 @@ export function PdfViewerModal({
   };
 
   const classification = doc.aiClassification;
-  const showWarning =
-    Boolean(doc.classificationNeedsReview) ||
-    Boolean(
-      classification &&
-        classification.outcome !== 'relevant',
-    );
+  const showWarning = shouldShowDocumentWarning(doc);
+  const humanDecisionNote =
+    !showWarning && classification && classification.outcome !== 'relevant'
+      ? doc.reviewState === 'moved'
+        ? 'Moved by you'
+        : 'Verified by you'
+      : null;
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-2 sm:p-6">
@@ -279,6 +282,7 @@ export function PdfViewerModal({
                   {' · '}
                   Category: {classification.docCategory}
                   {classification.source === 'jev' ? ' (verified via Jev 1.16)' : ' (local check)'}
+                  {humanDecisionNote ? ` · ${humanDecisionNote}` : ''}
                 </p>
                 <p className="mt-0.5 opacity-90">{classification.explanation}</p>
               </div>
@@ -291,7 +295,10 @@ export function PdfViewerModal({
                   onClick={async () => {
                     setBusy(true);
                     try {
-                      await onUpdate(doc.id, { classificationNeedsReview: false });
+                      await onUpdate(doc.id, {
+                        reviewState: 'accepted',
+                        classificationNeedsReview: false,
+                      });
                     } finally {
                       setBusy(false);
                     }
@@ -333,7 +340,11 @@ export function PdfViewerModal({
                 value={doc.subjectId ?? ''}
                 onChange={(e) => {
                   const nextId = e.target.value ? Number(e.target.value) : null;
-                  void onUpdate(doc.id, { subjectId: nextId });
+                  void onUpdate(doc.id, {
+                    subjectId: nextId,
+                    reviewState: 'moved',
+                    classificationNeedsReview: false,
+                  });
                 }}
                 className="px-2 py-1 rounded border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white"
               >
@@ -349,7 +360,13 @@ export function PdfViewerModal({
             <select
               aria-label="Document section"
               value={doc.section}
-              onChange={(e) => void onUpdate(doc.id, { section: e.target.value as DocumentSection })}
+              onChange={(e) =>
+                void onUpdate(doc.id, {
+                  section: e.target.value as DocumentSection,
+                  reviewState: showWarning ? 'moved' : doc.reviewState,
+                  classificationNeedsReview: false,
+                })
+              }
               className="px-2 py-1 rounded border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white"
             >
               <option value="lessons">Lessons</option>

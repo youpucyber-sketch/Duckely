@@ -13,7 +13,16 @@ import {
   Menu,
   X,
 } from 'lucide-react';
-import { auth, authFetch, logOut, signInWithGoogle } from './lib/firebase.ts';
+import {
+  auth,
+  authFetch,
+  formatFirebaseAuthError,
+  logOut,
+  resetPasswordByEmail,
+  signInWithEmail,
+  signInWithGoogle,
+  signUpWithEmail,
+} from './lib/firebase.ts';
 import {
   buildSamplePreviewWorkspace,
   type NavTab,
@@ -99,8 +108,41 @@ export default function App() {
     try {
       await signInWithGoogle();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Google sign-in failed.';
-      setAuthError(msg);
+      setAuthError(formatFirebaseAuthError(err));
+    }
+  };
+
+  const handleEmailSignIn = async (email: string, password: string) => {
+    setAuthError(null);
+    try {
+      await signInWithEmail(email, password);
+    } catch (err) {
+      setAuthError(formatFirebaseAuthError(err));
+      throw err;
+    }
+  };
+
+  const handleEmailSignUp = async (
+    email: string,
+    password: string,
+    displayName: string,
+  ) => {
+    setAuthError(null);
+    try {
+      await signUpWithEmail(email, password, displayName);
+    } catch (err) {
+      setAuthError(formatFirebaseAuthError(err));
+      throw err;
+    }
+  };
+
+  const handleResetPassword = async (email: string) => {
+    setAuthError(null);
+    try {
+      await resetPasswordByEmail(email);
+    } catch (err) {
+      setAuthError(formatFirebaseAuthError(err));
+      throw err;
     }
   };
 
@@ -136,12 +178,16 @@ export default function App() {
     return (
       <WelcomeView
         onSignIn={handleSignIn}
+        onEmailSignIn={handleEmailSignIn}
+        onEmailSignUp={handleEmailSignUp}
+        onResetPassword={handleResetPassword}
         onEnterPreview={() => {
           setWorkspace(buildSamplePreviewWorkspace());
           setPreviewMode(true);
           setActiveTab('home');
         }}
         authError={authError}
+        onClearAuthError={() => setAuthError(null)}
         darkMode={darkMode}
         onToggleDarkMode={() => setDarkMode((d) => !d)}
       />

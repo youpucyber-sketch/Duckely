@@ -100,15 +100,23 @@ export interface DocumentAiClassification {
 export interface SessionMemoryPayload {
   moduleName: string;
   topicsCovered: string[];
+  explainedConcepts?: string[];
   understoodConcepts: string[];
   difficulties: string[];
   exercisesAttempted: string[];
+  studentAnswersHighlights?: string[];
+  misconceptions?: string[];
   evaluationsSummary: string[];
+  currentTeachingStage?: string;
+  effectiveDifficulty?: string;
   teachingPreferences: string[];
   topicMastery: Record<string, 'not_assessed' | 'needs_review' | 'developing' | 'solid'>;
   nextAction: string;
   updatedAt: string;
 }
+
+export type DocumentReviewState = 'pending_review' | 'accepted' | 'moved';
+export type TutorSessionStatus = 'active' | 'archived';
 
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
@@ -135,6 +143,9 @@ export const subjects = pgTable('subjects', {
   moodleCourseId: integer('moodle_course_id'),
   moodleImported: boolean('moodle_imported').notNull().default(false),
   selected: boolean('selected').notNull().default(true),
+  // Student self-declared initial mastery level (1–5). NEVER overwritten automatically by AI estimates.
+  declaredLevel: integer('declared_level'),
+  declaredLevelUpdatedAt: timestamp('declared_level_updated_at'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -155,6 +166,8 @@ export const documents = pgTable('documents', {
   docType: text('doc_type').notNull().default('other'), // course | chapter | tp | exam | correction | notes | other
   classificationConfidence: real('classification_confidence').notNull().default(0),
   classificationNeedsReview: boolean('classification_needs_review').notNull().default(true),
+  // Independent human verification state so old AI uncertainty never overrides student acceptance/moves
+  reviewState: text('review_state').notNull().default('pending_review'), // pending_review | accepted | moved
   aiClassification: jsonb('ai_classification').$type<DocumentAiClassification | null>(),
   classificationCacheKey: text('classification_cache_key'),
   hasOriginalFile: boolean('has_original_file').notNull().default(false),
@@ -239,6 +252,10 @@ export const tutorSessions = pgTable('tutor_sessions', {
   learningStage: text('learning_stage').notNull().default('diagnose'), // diagnose | explain | demonstrate | question | evaluate | adapt | practice | validate
   difficulty: text('difficulty').notNull().default('beginner'), // beginner | intermediate | exam_ready
   language: text('language').notNull().default('en'),
+  status: text('status').notNull().default('active'), // active | archived
+  previousSessionId: integer('previous_session_id'),
+  sessionNumber: integer('session_number').notNull().default(1),
+  archivedAt: timestamp('archived_at'),
   sessionMemory: jsonb('session_memory').$type<SessionMemoryPayload | null>(),
   summarizedUpToMessageId: integer('summarized_up_to_message_id'),
   summaryExchangeCount: integer('summary_exchange_count').notNull().default(0),

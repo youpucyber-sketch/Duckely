@@ -2,12 +2,14 @@ import type {
   CitationRef,
   DefinitionItem,
   DocumentAiClassification,
+  DocumentReviewState,
   DocumentSection,
   EvaluationPayload,
   KeyConceptItem,
   MoodleCourseSummary,
   QuizQuestion,
   SessionMemoryPayload,
+  TutorSessionStatus,
 } from '../db/schema.ts';
 import type { DocumentType } from '../utils/classify.ts';
 import type { LearningStage, MasteryStatus } from '../utils/mastery.ts';
@@ -34,6 +36,8 @@ export interface SubjectRecord {
   moodleCourseId?: number | null;
   moodleImported?: boolean;
   selected?: boolean;
+  declaredLevel?: number | null;
+  declaredLevelUpdatedAt?: string | null;
   createdAt: string;
 }
 
@@ -49,6 +53,7 @@ export interface DocumentRecord {
   docType: DocumentType;
   classificationConfidence: number;
   classificationNeedsReview: boolean;
+  reviewState?: DocumentReviewState;
   aiClassification?: DocumentAiClassification | null;
   hasOriginalFile?: boolean;
   moodleResourceId?: string | null;
@@ -100,6 +105,10 @@ export interface TutorSessionRecord {
   learningStage: LearningStage;
   difficulty: 'beginner' | 'intermediate' | 'exam_ready';
   language: string;
+  status?: TutorSessionStatus;
+  previousSessionId?: number | null;
+  sessionNumber?: number;
+  archivedAt?: string | null;
   sessionMemory?: SessionMemoryPayload | null;
   summaryExchangeCount?: number;
   updatedAt: string;
@@ -164,9 +173,11 @@ export interface PublicAiStatus {
   geminiConfigured: boolean;
   geminiTutorModel: string;
   geminiLightModel: string;
+  geminiEmbeddingModel?: string;
   openRouterConfigured: boolean;
   openRouterJevModel: string;
   memorySummaryExchangeThreshold: number;
+  sessionRolloverMessageThreshold?: number;
 }
 
 export interface PublicMoodleConnection {
@@ -242,11 +253,13 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
     aiConfigured: false,
     aiStatus: {
       geminiConfigured: false,
-      geminiTutorModel: 'gemini-helium',
-      geminiLightModel: 'gemini-helium',
+      geminiTutorModel: 'gemini-3.8-flash',
+      geminiLightModel: 'gemini-3.5-flash-lite',
+      geminiEmbeddingModel: 'gemini-embedding-2',
       openRouterConfigured: false,
       openRouterJevModel: 'typesafe/jev-1.16',
       memorySummaryExchangeThreshold: 10,
+      sessionRolloverMessageThreshold: 20,
     },
     userProfile: {
       id: 0,
@@ -267,6 +280,7 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
         accentColor: '#1E3A8A',
         moodleImported: false,
         selected: true,
+        declaredLevel: 2,
         createdAt: now,
       },
       {
@@ -277,6 +291,7 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
         accentColor: '#0F766E',
         moodleImported: false,
         selected: true,
+        declaredLevel: null,
         createdAt: now,
       },
     ],
@@ -293,6 +308,7 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
         docType: 'course',
         classificationConfidence: 0.95,
         classificationNeedsReview: false,
+        reviewState: 'accepted',
         hasOriginalFile: false,
         aiClassification: {
           moduleRelevance: true,
@@ -337,6 +353,7 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
         docType: 'tp',
         classificationConfidence: 0.88,
         classificationNeedsReview: false,
+        reviewState: 'accepted',
         hasOriginalFile: false,
         aiClassification: {
           moduleRelevance: true,
@@ -381,6 +398,7 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
         docType: 'course',
         classificationConfidence: 0.61,
         classificationNeedsReview: true,
+        reviewState: 'pending_review',
         hasOriginalFile: false,
         aiClassification: {
           moduleRelevance: true,
@@ -489,11 +507,14 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
         id: 501,
         subjectId: 1,
         conceptId: 12,
-        title: 'Understanding 2NF with TP3 OrderLine',
+        title: 'Session 1',
         mode: 'tutor',
         learningStage: 'question',
         difficulty: 'beginner',
         language: 'en',
+        status: 'active',
+        sessionNumber: 1,
+        previousSessionId: null,
         summaryExchangeCount: 1,
         sessionMemory: {
           moduleName: 'Relational Databases',

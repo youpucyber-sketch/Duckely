@@ -1,16 +1,15 @@
-import { useState, type FormEvent } from 'react';
+import { useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   ArrowRight,
   BookOpen,
-  Check,
+  Clock,
   FileUp,
   Loader2,
   Plus,
-  ShieldCheck,
   Trash2,
 } from 'lucide-react';
-import type { MoodleCourseSummary } from '../db/schema.ts';
 import { authFetch } from '../lib/firebase.ts';
 
 interface OnboardingViewProps {
@@ -21,12 +20,12 @@ interface OnboardingViewProps {
   onSkipToHome?: () => void;
 }
 
-type Step = 'choice' | 'moodle' | 'moodle_select' | 'manual';
+type Step = 'choice' | 'manual';
 
 interface DraftModule {
   name: string;
-  code: string;
-  description: string;
+  needsReview: boolean;
+  alreadyExists: boolean;
   selected: boolean;
 }
 
@@ -41,113 +40,27 @@ export function OnboardingView({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
-  // Moodle state
-  const [moodleUrl, setMoodleUrl] = useState('');
-  const [serviceToken, setServiceToken] = useState('');
-  const [connecting, setConnecting] = useState(false);
-  const [siteName, setSiteName] = useState('');
-  const [detectedCourses, setDetectedCourses] = useState<MoodleCourseSummary[]>([]);
-  const [selectedCourseIds, setSelectedCourseIds] = useState<number[]>([]);
-  const [importing, setImporting] = useState(false);
-
-  // Manual state
+  // Manual setup state
   const [universityName, setUniversityName] = useState(initialUniversity);
   const [academicLevel, setAcademicLevel] = useState(initialLevel);
   const [draftModules, setDraftModules] = useState<DraftModule[]>([]);
   const [modName, setModName] = useState('');
-  const [modCode, setModCode] = useState('');
   const [parsingTimetable, setParsingTimetable] = useState(false);
   const [savingManual, setSavingManual] = useState(false);
-
-  const handleMoodleConnect = async (e: FormEvent) => {
-    e.preventDefault();
-    setErrorMsg(null);
-    setInfoMsg(null);
-
-    if (isDemoPreview) {
-      setErrorMsg('Sign in with Google to connect your real institutional Moodle account. In preview mode, use manual setup to explore.');
-      return;
-    }
-
-    setConnecting(true);
-    try {
-      const res = await authFetch('/api/moodle/connect', {
-        method: 'POST',
-        body: JSON.stringify({
-          instanceUrl: moodleUrl.trim(),
-          serviceToken: serviceToken.trim(),
-          authMethod: 'webservice_token',
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not connect to Moodle.');
-
-      setSiteName(data.siteName || 'Your university Moodle');
-      const courses: MoodleCourseSummary[] = Array.isArray(data.courses) ? data.courses : [];
-      setDetectedCourses(courses);
-      setSelectedCourseIds(courses.map((c) => c.id));
-      setServiceToken('');
-      if (data.warning) setInfoMsg(data.warning);
-      if (courses.length > 0) {
-        setStep('moodle_select');
-      } else {
-        setInfoMsg(
-          `Connected to ${data.siteName || 'Moodle'}, but no enrolled courses were returned by your permissions. You can still set up modules manually.`,
-        );
-      }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to reach Moodle Web Services.');
-    } finally {
-      setConnecting(false);
-    }
-  };
-
-  const toggleCourse = (id: number) => {
-    setSelectedCourseIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
-    );
-  };
-
-  const handleImportMoodleModules = async () => {
-    if (selectedCourseIds.length === 0) {
-      setErrorMsg('Select at least one module to add to My Courses.');
-      return;
-    }
-    setErrorMsg(null);
-    setImporting(true);
-    try {
-      const importRes = await authFetch('/api/moodle/import-modules', {
-        method: 'POST',
-        body: JSON.stringify({ courseIds: selectedCourseIds }),
-      });
-      const importData = await importRes.json();
-      if (!importRes.ok) throw new Error(importData.error || 'Failed to import selected modules.');
-
-      await authFetch('/api/onboarding/complete', {
-        method: 'POST',
-        body: JSON.stringify({
-          onboardingMode: 'moodle',
-          universityName: siteName || moodleUrl,
-          academicLevel,
-        }),
-      });
-      await onComplete();
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Module import failed.');
-    } finally {
-      setImporting(false);
-    }
-  };
 
   const handleAddDraftModule = () => {
     const clean = modName.trim();
     if (!clean) return;
     setDraftModules((prev) => [
       ...prev,
-      { name: clean, code: modCode.trim(), description: '', selected: true },
+      {
+        name: clean,
+        needsReview: false,
+        alreadyExists: false,
+        selected: true,
+      },
     ]);
     setModName('');
-    setModCode('');
   };
 
   const handleTimetableUpload = async (file: File | null) => {
@@ -169,17 +82,36 @@ export function OnboardingView({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not extract modules from that timetable.');
 
-      const found: DraftModule[] = (data.modules || []).map((m: { name: string; code: string; description: string }) => ({
-        name: m.name,
-        code: m.code || '',
-        description: m.description || '',
-        selected: true,
-      }));
+      const found: DraftModule[] = (data.modules || []).map(
+        (m: {
+          name: string;
+          needsReview?: boolean;
+          alreadyExists?: boolean;
+          preselected?: boolean;
+        }) => ({
+          name: m.name,
+          needsReview: Boolean(m.needsReview),
+          alreadyExists: Boolean(m.alreadyExists),
+          selected: m.preselected !== undefined ? Boolean(m.preselected) : !m.alreadyExists && !m.needsReview,
+        }),
+      );
+
       if (found.length === 0) {
-        setInfoMsg('No clear module names were found in that file. You can type them manually below.');
+        setInfoMsg('No clear module names were found in that file. You can add them manually below.');
       } else {
-        setDraftModules((prev) => [...prev, ...found]);
-        setInfoMsg(`Found ${found.length} possible module${found.length === 1 ? '' : 's'}. Review and confirm before continuing.`);
+        setDraftModules((prev) => {
+          const existingKeys = new Set(prev.map((p) => p.name.trim().toLowerCase()));
+          const additions = found.filter((f) => !existingKeys.has(f.name.trim().toLowerCase()));
+          return [...prev, ...additions];
+        });
+        const reviewCount = found.filter((f) => f.needsReview).length;
+        const dupCount = found.filter((f) => f.alreadyExists).length;
+        const extras: string[] = [];
+        if (reviewCount > 0) extras.push(`${reviewCount} marked for review`);
+        if (dupCount > 0) extras.push(`${dupCount} already in My Courses`);
+        setInfoMsg(
+          `Found ${found.length} candidate module${found.length === 1 ? '' : 's'}${extras.length ? ` (${extras.join(', ')})` : ''}. Edit or confirm before saving.`,
+        );
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Timetable parsing failed.');
@@ -199,16 +131,20 @@ export function OnboardingView({
       const palette = ['#1E3A8A', '#0F766E', '#4338CA', '#B45309', '#334155', '#0E7490'];
       const chosen = draftModules.filter((m) => m.selected && m.name.trim());
       for (let i = 0; i < chosen.length; i++) {
-        await authFetch('/api/subjects', {
+        const res = await authFetch('/api/subjects', {
           method: 'POST',
           body: JSON.stringify({
             name: chosen[i].name.trim(),
-            code: chosen[i].code.trim(),
-            description: chosen[i].description.trim(),
+            code: '',
+            description: '',
             accentColor: palette[i % palette.length],
             selected: true,
           }),
         });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.error || `Could not save module "${chosen[i].name}".`);
+        }
       }
       const res = await authFetch('/api/onboarding/complete', {
         method: 'POST',
@@ -230,6 +166,8 @@ export function OnboardingView({
     }
   };
 
+  const selectedCount = draftModules.filter((m) => m.selected && m.name.trim()).length;
+
   return (
     <div className="min-h-screen bg-[#F8F9FB] dark:bg-[#0C1118] text-[#111827] dark:text-[#F1F5F9] flex flex-col justify-center px-5 py-12">
       <div className="max-w-2xl w-full mx-auto space-y-8">
@@ -249,7 +187,7 @@ export function OnboardingView({
           )}
         </div>
 
-        {/* Step 1: First Question */}
+        {/* Step 1: Setup Options (Moodle temporarily Coming Soon) */}
         {step === 'choice' && (
           <div className="space-y-6">
             <div>
@@ -257,38 +195,15 @@ export function OnboardingView({
                 First-time setup
               </p>
               <h1 className="font-serif text-3xl sm:text-4xl font-semibold tracking-tight text-[#0F172A] dark:text-white">
-                Does your university use Moodle?
+                Add your university modules
               </h1>
               <p className="text-sm sm:text-base text-[#475569] dark:text-[#CBD5E1] mt-3 leading-relaxed">
-                Choose how you want to add your modules. You can always change this later in Settings.
+                Start by adding your courses manually or uploading your timetable so Duckely can detect modules for you to review.
               </p>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <button
-                type="button"
-                onClick={() => {
-                  setErrorMsg(null);
-                  setInfoMsg(null);
-                  setStep('moodle');
-                }}
-                className="p-6 rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] hover:border-[#1E3A8A] dark:hover:border-[#60A5FA] text-left transition-colors flex flex-col justify-between gap-6"
-              >
-                <div className="space-y-2">
-                  <ShieldCheck className="w-6 h-6 text-[#1E3A8A] dark:text-[#60A5FA]" />
-                  <h2 className="font-serif text-xl font-semibold text-[#0F172A] dark:text-white">
-                    Yes, my university uses Moodle
-                  </h2>
-                  <p className="text-sm text-[#475569] dark:text-[#94A3B8] leading-relaxed">
-                    Securely connect via Moodle Web Services to detect and pick your enrolled modules.
-                  </p>
-                </div>
-                <span className="inline-flex items-center gap-1.5 text-sm font-medium text-[#1E3A8A] dark:text-[#60A5FA]">
-                  Connect Moodle
-                  <ArrowRight className="w-4 h-4" />
-                </span>
-              </button>
-
+              {/* Primary available option: Manual setup */}
               <button
                 type="button"
                 onClick={() => {
@@ -296,188 +211,48 @@ export function OnboardingView({
                   setInfoMsg(null);
                   setStep('manual');
                 }}
-                className="p-6 rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] hover:border-[#1E3A8A] dark:hover:border-[#60A5FA] text-left transition-colors flex flex-col justify-between gap-6"
+                className="p-6 rounded-xl bg-white dark:bg-[#131B26] border border-[#1E3A8A] dark:border-[#60A5FA] hover:bg-[#F8FAFC] dark:hover:bg-[#1A2433] text-left transition-colors flex flex-col justify-between gap-6"
               >
                 <div className="space-y-2">
-                  <BookOpen className="w-6 h-6 text-[#0F766E] dark:text-[#2DD4BF]" />
+                  <BookOpen className="w-6 h-6 text-[#1E3A8A] dark:text-[#60A5FA]" />
                   <h2 className="font-serif text-xl font-semibold text-[#0F172A] dark:text-white">
-                    No, I want to set up my courses manually
+                    Set up my courses manually
                   </h2>
                   <p className="text-sm text-[#475569] dark:text-[#94A3B8] leading-relaxed">
-                    Add your modules directly or upload a timetable to detect your courses automatically.
+                    Add your modules directly or upload a timetable to review and confirm detected courses.
                   </p>
                 </div>
-                <span className="inline-flex items-center gap-1.5 text-sm font-medium text-[#0F766E] dark:text-[#2DD4BF]">
-                  Set up manually
+                <span className="inline-flex items-center gap-1.5 text-sm font-medium text-[#1E3A8A] dark:text-[#60A5FA]">
+                  Continue with manual setup
                   <ArrowRight className="w-4 h-4" />
                 </span>
               </button>
-            </div>
-          </div>
-        )}
 
-        {/* Step 2A: Moodle Connection */}
-        {step === 'moodle' && (
-          <div className="p-6 sm:p-8 rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] space-y-6">
-            <button
-              type="button"
-              onClick={() => setStep('choice')}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-[#64748B] hover:text-[#0F172A] dark:hover:text-white"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              Back
-            </button>
-
-            <div>
-              <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#0F172A] dark:text-white">
-                Connect your university Moodle
-              </h1>
-              <p className="text-sm text-[#475569] dark:text-[#94A3B8] mt-2 leading-relaxed">
-                Duckely uses official Moodle Web Services to fetch the modules available to your account.
-                <strong> Your Moodle password is never requested or stored.</strong>
-              </p>
-            </div>
-
-            <form onSubmit={handleMoodleConnect} className="space-y-4">
-              <div>
-                <label htmlFor="onb-moodle-url" className="block text-xs font-medium text-[#475569] dark:text-[#CBD5E1] mb-1.5">
-                  University Moodle URL
-                </label>
-                <input
-                  id="onb-moodle-url"
-                  type="url"
-                  required
-                  value={moodleUrl}
-                  onChange={(e) => setMoodleUrl(e.target.value)}
-                  placeholder="https://moodle.university.edu"
-                  className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white"
-                />
-              </div>
-
-              <div>
-                <label htmlFor="onb-moodle-token" className="block text-xs font-medium text-[#475569] dark:text-[#CBD5E1] mb-1.5">
-                  Authorized Moodle Web Service token
-                </label>
-                <input
-                  id="onb-moodle-token"
-                  type="password"
-                  required
-                  autoComplete="off"
-                  value={serviceToken}
-                  onChange={(e) => setServiceToken(e.target.value)}
-                  placeholder="Issued under Moodle → Profile → Security keys"
-                  className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white"
-                />
-                <p className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-1.5">
-                  Only available if your university enabled Moodle Web Services. Tokens are encrypted server-side and can be disconnected anytime.
-                </p>
-              </div>
-
-              {errorMsg && (
-                <div role="alert" className="p-3 rounded-lg bg-[#FEF2F2] dark:bg-[#450A0A]/40 border border-[#FCA5A5] dark:border-[#7F1D1D] text-xs text-[#991B1B] dark:text-[#FCA5A5]">
-                  {errorMsg}
+              {/* Temporarily disabled: Moodle Coming Soon */}
+              <div className="p-6 rounded-xl bg-[#F8F9FB] dark:bg-[#131B26]/60 border border-[#E4E7EC] dark:border-[#222E3F] text-left flex flex-col justify-between gap-6 opacity-90">
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <Clock className="w-5 h-5 text-[#64748B] dark:text-[#94A3B8]" />
+                    <span className="text-[11px] font-medium text-[#64748B] dark:text-[#94A3B8]">
+                      Coming soon
+                    </span>
+                  </div>
+                  <h2 className="font-serif text-xl font-semibold text-[#0F172A] dark:text-white">
+                    Moodle Integration — Coming Soon
+                  </h2>
+                  <p className="text-sm text-[#475569] dark:text-[#94A3B8] leading-relaxed">
+                    Direct connection to your university Moodle platform is temporarily unavailable. Please use manual setup or upload your timetable to continue.
+                  </p>
                 </div>
-              )}
-              {infoMsg && (
-                <div className="p-3 rounded-lg bg-[#EFF6FF] dark:bg-[#172554]/40 border border-[#BFDBFE] dark:border-[#1E3A8A] text-xs text-[#1E3A8A] dark:text-[#BFDBFE]">
-                  {infoMsg}
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setErrorMsg(null);
-                    setStep('manual');
-                  }}
-                  className="text-xs font-medium text-[#475569] dark:text-[#CBD5E1] hover:underline"
-                >
-                  Skip Moodle and set up manually
-                </button>
-                <button
-                  type="submit"
-                  disabled={connecting}
-                  className="px-5 py-2.5 text-sm font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] inline-flex items-center gap-2 disabled:opacity-60"
-                >
-                  {connecting && <Loader2 className="w-4 h-4 animate-spin" />}
-                  {connecting ? 'Connecting…' : 'Connect and detect modules'}
-                </button>
+                <span className="text-xs font-medium text-[#64748B] dark:text-[#94A3B8]">
+                  Unavailable for now
+                </span>
               </div>
-            </form>
-          </div>
-        )}
-
-        {/* Step 2B: Moodle Module Selection */}
-        {step === 'moodle_select' && (
-          <div className="p-6 sm:p-8 rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] space-y-6">
-            <div>
-              <p className="text-xs font-medium text-[#047857] dark:text-[#34D399] mb-1">
-                Connected to {siteName}
-              </p>
-              <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#0F172A] dark:text-white">
-                Select your modules
-              </h1>
-              <p className="text-sm text-[#475569] dark:text-[#94A3B8] mt-1.5">
-                Pick the courses you want to study in Duckely. Only selected modules are added to My Courses.
-              </p>
-            </div>
-
-            <div className="divide-y divide-[#E4E7EC] dark:divide-[#222E3F] border border-[#E4E7EC] dark:border-[#222E3F] rounded-lg max-h-80 overflow-y-auto">
-              {detectedCourses.map((course) => {
-                const checked = selectedCourseIds.includes(course.id);
-                return (
-                  <label
-                    key={course.id}
-                    className="flex items-start gap-3 p-4 cursor-pointer hover:bg-[#F8FAFC] dark:hover:bg-[#1A2433]"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleCourse(course.id)}
-                      className="mt-1 h-4 w-4 rounded border-[#CBD5E1] text-[#1E3A8A]"
-                    />
-                    <div className="min-w-0">
-                      <p className="text-sm font-medium text-[#0F172A] dark:text-white">
-                        {course.fullName}
-                      </p>
-                      <p className="text-xs font-mono text-[#64748B] dark:text-[#94A3B8]">
-                        {course.shortName}
-                      </p>
-                    </div>
-                  </label>
-                );
-              })}
-            </div>
-
-            {errorMsg && (
-              <p role="alert" className="text-xs text-[#B91C1C] dark:text-[#F87171]">
-                {errorMsg}
-              </p>
-            )}
-
-            <div className="flex items-center justify-between gap-3">
-              <button
-                type="button"
-                onClick={() => setStep('manual')}
-                className="text-xs font-medium text-[#64748B] hover:underline"
-              >
-                Add modules manually instead
-              </button>
-              <button
-                type="button"
-                disabled={importing}
-                onClick={() => void handleImportMoodleModules()}
-                className="px-5 py-2.5 text-sm font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] inline-flex items-center gap-2 disabled:opacity-60"
-              >
-                {importing ? <Loader2 className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
-                Add {selectedCourseIds.length} module{selectedCourseIds.length === 1 ? '' : 's'}
-              </button>
             </div>
           </div>
         )}
 
-        {/* Step 3: Manual Setup */}
+        {/* Step 2: Manual Setup & Timetable Review */}
         {step === 'manual' && (
           <div className="p-6 sm:p-8 rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] space-y-6">
             <button
@@ -494,7 +269,7 @@ export function OnboardingView({
                 Set up your courses
               </h1>
               <p className="text-sm text-[#475569] dark:text-[#94A3B8] mt-1.5">
-                Tell us your university and add your modules manually or by uploading your timetable.
+                Enter your university details and add your modules manually or by uploading a timetable. Nothing is saved until you confirm below.
               </p>
             </div>
 
@@ -534,7 +309,7 @@ export function OnboardingView({
                   Upload timetable (optional)
                 </p>
                 <p className="text-xs text-[#64748B] dark:text-[#94A3B8]">
-                  PDF, DOCX, TXT, or image. We detect modules for you to confirm.
+                  PDF, DOCX, TXT, or image. Review detected modules before saving.
                 </p>
               </div>
               <label className="px-3.5 py-2 text-xs font-medium rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131B26] text-[#0F172A] dark:text-white cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0">
@@ -552,11 +327,13 @@ export function OnboardingView({
               </label>
             </div>
 
-            {/* Add module row */}
+            {/* Add module row + Editable review list */}
             <div className="space-y-3">
-              <p className="text-xs font-medium text-[#475569] dark:text-[#CBD5E1]">
-                Your modules
-              </p>
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-medium text-[#475569] dark:text-[#CBD5E1]">
+                  Your modules ({selectedCount} selected)
+                </p>
+              </div>
               <div className="flex flex-col sm:flex-row gap-2">
                 <input
                   type="text"
@@ -568,15 +345,8 @@ export function OnboardingView({
                       handleAddDraftModule();
                     }
                   }}
-                  placeholder="Module name (e.g., Data Structures)"
+                  placeholder="Add missing module (e.g., Data Structures)"
                   className="flex-1 px-3 py-2 text-sm rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white"
-                />
-                <input
-                  type="text"
-                  value={modCode}
-                  onChange={(e) => setModCode(e.target.value)}
-                  placeholder="Code (optional)"
-                  className="sm:w-32 px-3 py-2 text-sm rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white"
                 />
                 <button
                   type="button"
@@ -591,35 +361,54 @@ export function OnboardingView({
               {draftModules.length > 0 && (
                 <div className="divide-y divide-[#E4E7EC] dark:divide-[#222E3F] border border-[#E4E7EC] dark:border-[#222E3F] rounded-lg">
                   {draftModules.map((m, idx) => (
-                    <div key={`${m.name}-${idx}`} className="flex items-center justify-between gap-3 px-3.5 py-2.5">
-                      <label className="flex items-center gap-3 min-w-0 flex-1 cursor-pointer">
+                    <div key={`draft-${idx}`} className="p-3.5 space-y-1.5">
+                      <div className="flex items-center gap-3">
                         <input
                           type="checkbox"
                           checked={m.selected}
+                          aria-label={`Select ${m.name}`}
                           onChange={() =>
                             setDraftModules((prev) =>
                               prev.map((item, i) => (i === idx ? { ...item, selected: !item.selected } : item)),
                             )
                           }
-                          className="h-4 w-4 rounded border-[#CBD5E1]"
+                          className="h-4 w-4 rounded border-[#CBD5E1] shrink-0"
                         />
-                        <span className="text-sm font-medium text-[#0F172A] dark:text-white truncate">
-                          {m.name}
-                        </span>
-                        {m.code && (
-                          <span className="text-xs font-mono text-[#64748B] shrink-0">
-                            {m.code}
-                          </span>
-                        )}
-                      </label>
-                      <button
-                        type="button"
-                        aria-label={`Remove ${m.name}`}
-                        onClick={() => setDraftModules((prev) => prev.filter((_, i) => i !== idx))}
-                        className="p-1 text-[#94A3B8] hover:text-[#B91C1C]"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                        <input
+                          type="text"
+                          aria-label="Edit module name"
+                          value={m.name}
+                          onChange={(e) =>
+                            setDraftModules((prev) =>
+                              prev.map((item, i) => (i === idx ? { ...item, name: e.target.value } : item)),
+                            )
+                          }
+                          className="flex-1 min-w-0 px-2.5 py-1.5 text-sm font-medium rounded border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white"
+                        />
+                        <button
+                          type="button"
+                          aria-label={`Remove ${m.name}`}
+                          onClick={() => setDraftModules((prev) => prev.filter((_, i) => i !== idx))}
+                          className="p-1.5 text-[#94A3B8] hover:text-[#B91C1C] shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      {(m.needsReview || m.alreadyExists) && (
+                        <div className="pl-7 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                          {m.alreadyExists && (
+                            <span className="font-medium text-[#1E3A8A] dark:text-[#93C5FD]">
+                              Already in My Courses
+                            </span>
+                          )}
+                          {m.needsReview && (
+                            <span className="inline-flex items-center gap-1 font-medium text-[#B45309] dark:text-[#FBBF24]">
+                              <AlertCircle className="w-3 h-3" />
+                              Needs review
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -645,7 +434,9 @@ export function OnboardingView({
                 className="px-5 py-2.5 text-sm font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] inline-flex items-center gap-2 disabled:opacity-60"
               >
                 {savingManual && <Loader2 className="w-4 h-4 animate-spin" />}
-                Continue to Duckely
+                {selectedCount > 0
+                  ? `Confirm ${selectedCount} module${selectedCount === 1 ? '' : 's'} & continue`
+                  : 'Continue to Duckely'}
                 <ArrowRight className="w-4 h-4" />
               </button>
             </div>
