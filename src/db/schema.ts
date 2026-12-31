@@ -7,6 +7,7 @@ import {
   serial,
   text,
   timestamp,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
 export interface CitationRef {
@@ -58,6 +59,55 @@ export interface MoodleCourseSummary {
   shortName: string;
   fullName: string;
   selected: boolean;
+  summary?: string;
+}
+
+export type DocumentSection = 'lessons' | 'exercises';
+
+export type ClassificationOutcome =
+  | 'relevant'
+  | 'uncertain'
+  | 'possible_mismatch'
+  | 'insufficient_content';
+
+export type JevDocCategory = 'lesson' | 'exercise' | 'mixed' | 'other' | 'unclear';
+
+export interface DocumentAiClassification {
+  moduleRelevance: boolean | null;
+  moduleRelevanceProbability: number | null;
+  docCategory: JevDocCategory;
+  categoryProbabilities: Record<string, number>;
+  contentSufficient: boolean;
+  contentSufficiencyProbability: number | null;
+  outcome: ClassificationOutcome;
+  confidenceLabel: 'high' | 'moderate' | 'low';
+  explanation: string;
+  suggestedSection: DocumentSection | null;
+  needsReview: boolean;
+  source: 'jev' | 'local_heuristic';
+  model: string | null;
+  cacheKey: string;
+  classifiedAt: string;
+  cacheHit: boolean;
+  costUsd: number | null;
+  localSignals: {
+    keywordOverlap: number;
+    wordCount: number;
+    filenameMatchedModule: boolean;
+  };
+}
+
+export interface SessionMemoryPayload {
+  moduleName: string;
+  topicsCovered: string[];
+  understoodConcepts: string[];
+  difficulties: string[];
+  exercisesAttempted: string[];
+  evaluationsSummary: string[];
+  teachingPreferences: string[];
+  topicMastery: Record<string, 'not_assessed' | 'needs_review' | 'developing' | 'solid'>;
+  nextAction: string;
+  updatedAt: string;
 }
 
 export const users = pgTable('users', {
@@ -66,6 +116,10 @@ export const users = pgTable('users', {
   email: text('email').notNull(),
   displayName: text('display_name').notNull().default('Student'),
   preferredLanguage: text('preferred_language').notNull().default('en'),
+  onboardingCompleted: boolean('onboarding_completed').notNull().default(false),
+  onboardingMode: text('onboarding_mode').notNull().default('pending'), // pending | moodle | manual
+  universityName: text('university_name').notNull().default(''),
+  academicLevel: text('academic_level').notNull().default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -78,6 +132,9 @@ export const subjects = pgTable('subjects', {
   code: text('code').notNull().default(''),
   description: text('description').notNull().default(''),
   accentColor: text('accent_color').notNull().default('#1E3A8A'),
+  moodleCourseId: integer('moodle_course_id'),
+  moodleImported: boolean('moodle_imported').notNull().default(false),
+  selected: boolean('selected').notNull().default(true),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -90,12 +147,18 @@ export const documents = pgTable('documents', {
     onDelete: 'set null',
   }),
   originalFilename: text('original_filename').notNull(),
+  displayTitle: text('display_title').notNull().default(''),
+  section: text('section').notNull().default('lessons'), // lessons | exercises
   mimeType: text('mime_type').notNull(),
   fileSizeBytes: integer('file_size_bytes').notNull(),
   contentHash: text('content_hash').notNull(),
   docType: text('doc_type').notNull().default('other'), // course | chapter | tp | exam | correction | notes | other
   classificationConfidence: real('classification_confidence').notNull().default(0),
   classificationNeedsReview: boolean('classification_needs_review').notNull().default(true),
+  aiClassification: jsonb('ai_classification').$type<DocumentAiClassification | null>(),
+  classificationCacheKey: text('classification_cache_key'),
+  hasOriginalFile: boolean('has_original_file').notNull().default(false),
+  moodleResourceId: text('moodle_resource_id'),
   chapter: text('chapter').notNull().default(''),
   academicYear: text('academic_year').notNull().default(''),
   sourceProvenance: text('source_provenance').notNull().default('manual_upload'),
@@ -106,6 +169,21 @@ export const documents = pgTable('documents', {
   extractedText: text('extracted_text').notNull().default(''),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+// Binary storage for original PDFs / uploaded files so the in-app PDF viewer can render real pages
+export const documentFiles = pgTable('document_files', {
+  id: serial('id').primaryKey(),
+  documentId: integer('document_id')
+    .references(() => documents.id, { onDelete: 'cascade' })
+    .notNull()
+    .unique(),
+  userId: integer('user_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  mimeType: text('mime_type').notNull(),
+  dataBase64: text('data_base64').notNull(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
 export const documentChunks = pgTable('document_chunks', {
@@ -161,6 +239,9 @@ export const tutorSessions = pgTable('tutor_sessions', {
   learningStage: text('learning_stage').notNull().default('diagnose'), // diagnose | explain | demonstrate | question | evaluate | adapt | practice | validate
   difficulty: text('difficulty').notNull().default('beginner'), // beginner | intermediate | exam_ready
   language: text('language').notNull().default('en'),
+  sessionMemory: jsonb('session_memory').$type<SessionMemoryPayload | null>(),
+  summarizedUpToMessageId: integer('summarized_up_to_message_id'),
+  summaryExchangeCount: integer('summary_exchange_count').notNull().default(0),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -180,6 +261,42 @@ export const tutorMessages = pgTable('tutor_messages', {
   knowledgeOrigin: text('knowledge_origin').notNull().default('documents'), // documents | mixed | general
   hintText: text('hint_text'),
   evaluation: jsonb('evaluation').$type<EvaluationPayload | null>(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+// Layer 3 persistent student learning profile scoped to user + module
+export const studentLearningProfiles = pgTable(
+  'student_learning_profiles',
+  {
+    id: serial('id').primaryKey(),
+    userId: integer('user_id')
+      .references(() => users.id, { onDelete: 'cascade' })
+      .notNull(),
+    subjectId: integer('subject_id')
+      .references(() => subjects.id, { onDelete: 'cascade' })
+      .notNull(),
+    understoodTopics: jsonb('understood_topics').$type<string[]>().notNull().default([]),
+    difficulties: jsonb('difficulties').$type<string[]>().notNull().default([]),
+    teachingPreferences: jsonb('teaching_preferences').$type<string[]>().notNull().default([]),
+    topicMastery: jsonb('topic_mastery').$type<Record<string, string>>().notNull().default({}),
+    nextAction: text('next_action').notNull().default(''),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex('student_profile_user_subject_idx').on(table.userId, table.subjectId)],
+);
+
+// Centralized AI API usage and cost tracking (never stores prompts or secrets)
+export const aiUsageLogs = pgTable('ai_usage_logs', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  service: text('service').notNull(), // gemini_tutor | gemini_summary | gemini_light | openrouter_jev
+  model: text('model').notNull(),
+  promptTokens: integer('prompt_tokens').notNull().default(0),
+  completionTokens: integer('completion_tokens').notNull().default(0),
+  costUsd: real('cost_usd'),
+  cacheHit: boolean('cache_hit').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
@@ -264,6 +381,8 @@ export const quizAttempts = pgTable('quiz_attempts', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+// Moodle Web Services connection — NEVER stores Moodle passwords!
+// Only optional AES-256-GCM encrypted Web Service tokens are stored server-side.
 export const moodleConnections = pgTable('moodle_connections', {
   id: serial('id').primaryKey(),
   userId: integer('user_id')
@@ -271,8 +390,13 @@ export const moodleConnections = pgTable('moodle_connections', {
     .notNull()
     .unique(),
   instanceUrl: text('instance_url').notNull().default(''),
+  siteName: text('site_name'),
   authMethod: text('auth_method').notNull().default('webservice_token'), // webservice_token | oauth_sso
-  status: text('status').notNull().default('not_configured'), // not_configured | configured_unverified | connected | error
+  status: text('status').notNull().default('not_configured'), // not_configured | configured_unverified | connected | error | expired
+  encryptedToken: text('encrypted_token'),
+  tokenIv: text('token_iv'),
+  tokenAuthTag: text('token_auth_tag'),
+  tokenExpiresAt: timestamp('token_expires_at'),
   lastCheckedAt: timestamp('last_checked_at'),
   lastError: text('last_error'),
   enabledCourses: jsonb('enabled_courses').$type<MoodleCourseSummary[]>().notNull().default([]),

@@ -1,6 +1,7 @@
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
+  aiUsageLogs,
   concepts,
   documentChunks,
   documents,
@@ -8,6 +9,7 @@ import {
   moodleConnections,
   quizAttempts,
   quizzes,
+  studentLearningProfiles,
   studyNotes,
   subjects,
   tutorMessages,
@@ -35,47 +37,82 @@ export async function getOrCreateUser(uid: string, email: string, displayName?: 
   }
 }
 
+export async function getUserProfile(userId: number) {
+  const [row] = await db
+    .select({
+      id: users.id,
+      email: users.email,
+      displayName: users.displayName,
+      preferredLanguage: users.preferredLanguage,
+      onboardingCompleted: users.onboardingCompleted,
+      onboardingMode: users.onboardingMode,
+      universityName: users.universityName,
+      academicLevel: users.academicLevel,
+    })
+    .from(users)
+    .where(eq(users.id, userId))
+    .limit(1);
+  return row ?? null;
+}
+
 export async function getUserWorkspaceData(userId: number) {
-  const [userSubjects, userDocs, userConcepts, userSessions, userCards, userNotes, userQuizzes, chunkCounts] =
-    await Promise.all([
-      db.select().from(subjects).where(eq(subjects.userId, userId)).orderBy(asc(subjects.createdAt)),
-      db
-        .select({
-          id: documents.id,
-          subjectId: documents.subjectId,
-          originalFilename: documents.originalFilename,
-          mimeType: documents.mimeType,
-          fileSizeBytes: documents.fileSizeBytes,
-          contentHash: documents.contentHash,
-          docType: documents.docType,
-          classificationConfidence: documents.classificationConfidence,
-          classificationNeedsReview: documents.classificationNeedsReview,
-          chapter: documents.chapter,
-          academicYear: documents.academicYear,
-          sourceProvenance: documents.sourceProvenance,
-          status: documents.status,
-          errorMessage: documents.errorMessage,
-          pageCount: documents.pageCount,
-          wordCount: documents.wordCount,
-          createdAt: documents.createdAt,
-        })
-        .from(documents)
-        .where(eq(documents.userId, userId))
-        .orderBy(desc(documents.createdAt)),
-      db.select().from(concepts).where(eq(concepts.userId, userId)).orderBy(desc(concepts.lastAssessedAt), asc(concepts.name)),
-      db.select().from(tutorSessions).where(eq(tutorSessions.userId, userId)).orderBy(desc(tutorSessions.updatedAt)),
-      db.select().from(flashcards).where(eq(flashcards.userId, userId)).orderBy(asc(flashcards.nextReviewAt), desc(flashcards.createdAt)),
-      db.select().from(studyNotes).where(eq(studyNotes.userId, userId)).orderBy(desc(studyNotes.updatedAt)),
-      db.select().from(quizzes).where(eq(quizzes.userId, userId)).orderBy(desc(quizzes.createdAt)),
-      db
-        .select({
-          documentId: documentChunks.documentId,
-          count: sql<number>`count(*)::int`,
-        })
-        .from(documentChunks)
-        .where(eq(documentChunks.userId, userId))
-        .groupBy(documentChunks.documentId),
-    ]);
+  const [
+    userProfile,
+    userSubjects,
+    userDocs,
+    userConcepts,
+    userSessions,
+    userCards,
+    userNotes,
+    userQuizzes,
+    userLearningProfiles,
+    chunkCounts,
+  ] = await Promise.all([
+    getUserProfile(userId),
+    db.select().from(subjects).where(eq(subjects.userId, userId)).orderBy(asc(subjects.createdAt)),
+    db
+      .select({
+        id: documents.id,
+        subjectId: documents.subjectId,
+        originalFilename: documents.originalFilename,
+        displayTitle: documents.displayTitle,
+        section: documents.section,
+        mimeType: documents.mimeType,
+        fileSizeBytes: documents.fileSizeBytes,
+        contentHash: documents.contentHash,
+        docType: documents.docType,
+        classificationConfidence: documents.classificationConfidence,
+        classificationNeedsReview: documents.classificationNeedsReview,
+        aiClassification: documents.aiClassification,
+        hasOriginalFile: documents.hasOriginalFile,
+        moodleResourceId: documents.moodleResourceId,
+        chapter: documents.chapter,
+        academicYear: documents.academicYear,
+        sourceProvenance: documents.sourceProvenance,
+        status: documents.status,
+        errorMessage: documents.errorMessage,
+        pageCount: documents.pageCount,
+        wordCount: documents.wordCount,
+        createdAt: documents.createdAt,
+      })
+      .from(documents)
+      .where(eq(documents.userId, userId))
+      .orderBy(desc(documents.createdAt)),
+    db.select().from(concepts).where(eq(concepts.userId, userId)).orderBy(desc(concepts.lastAssessedAt), asc(concepts.name)),
+    db.select().from(tutorSessions).where(eq(tutorSessions.userId, userId)).orderBy(desc(tutorSessions.updatedAt)),
+    db.select().from(flashcards).where(eq(flashcards.userId, userId)).orderBy(asc(flashcards.nextReviewAt), desc(flashcards.createdAt)),
+    db.select().from(studyNotes).where(eq(studyNotes.userId, userId)).orderBy(desc(studyNotes.updatedAt)),
+    db.select().from(quizzes).where(eq(quizzes.userId, userId)).orderBy(desc(quizzes.createdAt)),
+    db.select().from(studentLearningProfiles).where(eq(studentLearningProfiles.userId, userId)).orderBy(desc(studentLearningProfiles.updatedAt)),
+    db
+      .select({
+        documentId: documentChunks.documentId,
+        count: sql<number>`count(*)::int`,
+      })
+      .from(documentChunks)
+      .where(eq(documentChunks.userId, userId))
+      .groupBy(documentChunks.documentId),
+  ]);
 
   const chunkCountMap = new Map<number, number>();
   for (const row of chunkCounts) {
@@ -83,6 +120,7 @@ export async function getUserWorkspaceData(userId: number) {
   }
 
   return {
+    userProfile,
     subjects: userSubjects,
     documents: userDocs.map((d) => ({ ...d, chunkCount: chunkCountMap.get(d.id) ?? 0 })),
     concepts: userConcepts,
@@ -90,6 +128,7 @@ export async function getUserWorkspaceData(userId: number) {
     flashcards: userCards,
     notes: userNotes,
     quizzes: userQuizzes,
+    learningProfiles: userLearningProfiles,
   };
 }
 
@@ -181,7 +220,30 @@ export async function recordConceptEvidence(
   return inserted;
 }
 
-export async function getMoodleConnection(userId: number) {
+// Public-safe Moodle connection projection (NEVER returns encryptedToken, tokenIv, or tokenAuthTag!)
+export async function getPublicMoodleConnection(userId: number) {
+  const rows = await db
+    .select({
+      id: moodleConnections.id,
+      instanceUrl: moodleConnections.instanceUrl,
+      siteName: moodleConnections.siteName,
+      authMethod: moodleConnections.authMethod,
+      status: moodleConnections.status,
+      hasStoredToken: sql<boolean>`(${moodleConnections.encryptedToken} IS NOT NULL)`,
+      tokenExpiresAt: moodleConnections.tokenExpiresAt,
+      lastCheckedAt: moodleConnections.lastCheckedAt,
+      lastError: moodleConnections.lastError,
+      enabledCourses: moodleConnections.enabledCourses,
+      updatedAt: moodleConnections.updatedAt,
+    })
+    .from(moodleConnections)
+    .where(eq(moodleConnections.userId, userId))
+    .limit(1);
+  return rows[0] ?? null;
+}
+
+// Backend-only internal fetch including encrypted token columns
+export async function getInternalMoodleConnection(userId: number) {
   const rows = await db
     .select()
     .from(moodleConnections)
@@ -214,4 +276,33 @@ export async function getQuizAttemptsForUser(userId: number) {
     .where(eq(quizAttempts.userId, userId))
     .orderBy(desc(quizAttempts.createdAt))
     .limit(30);
+}
+
+export async function getAiUsageSummary(userId: number) {
+  const rows = await db
+    .select({
+      service: aiUsageLogs.service,
+      model: aiUsageLogs.model,
+      requests: sql<number>`count(*)::int`,
+      cacheHits: sql<number>`sum(case when ${aiUsageLogs.cacheHit} then 1 else 0 end)::int`,
+      promptTokens: sql<number>`coalesce(sum(${aiUsageLogs.promptTokens}), 0)::int`,
+      completionTokens: sql<number>`coalesce(sum(${aiUsageLogs.completionTokens}), 0)::int`,
+      totalCostUsd: sql<number | null>`sum(${aiUsageLogs.costUsd})`,
+    })
+    .from(aiUsageLogs)
+    .where(eq(aiUsageLogs.userId, userId))
+    .groupBy(aiUsageLogs.service, aiUsageLogs.model);
+
+  const totals = rows.reduce(
+    (acc, r) => ({
+      requests: acc.requests + (r.requests || 0),
+      cacheHits: acc.cacheHits + (r.cacheHits || 0),
+      promptTokens: acc.promptTokens + (r.promptTokens || 0),
+      completionTokens: acc.completionTokens + (r.completionTokens || 0),
+      totalCostUsd: acc.totalCostUsd + (typeof r.totalCostUsd === 'number' ? r.totalCostUsd : 0),
+    }),
+    { requests: 0, cacheHits: 0, promptTokens: 0, completionTokens: 0, totalCostUsd: 0 },
+  );
+
+  return { byService: rows, totals };
 }

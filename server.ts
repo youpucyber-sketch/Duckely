@@ -11,20 +11,27 @@ import { db } from './src/db/index.ts';
 import {
   concepts,
   documentChunks,
+  documentFiles,
   documents,
   flashcards,
   moodleConnections,
   quizAttempts,
   quizzes,
+  studentLearningProfiles,
   studyNotes,
   subjects,
   tutorMessages,
   tutorSessions,
+  users,
+  type DocumentSection,
+  type MoodleCourseSummary,
 } from './src/db/schema.ts';
 import { requireAuth, type AuthRequest } from './src/middleware/auth.ts';
 import {
-  getMoodleConnection,
+  getAiUsageSummary,
+  getInternalMoodleConnection,
   getOrCreateUser,
+  getPublicMoodleConnection,
   getQuizAttemptsForUser,
   getRetrievableChunksForUser,
   getSessionWithMessages,
@@ -33,9 +40,33 @@ import {
 } from './src/server/repository.ts';
 import { extractDocumentContent } from './src/server/extract.ts';
 import {
+  AI_CONFIG,
+  getPublicAiStatus,
+  logAiUsage,
+} from './src/server/aiConfig.ts';
+import { classifyDocumentWithJev } from './src/server/jev.ts';
+import {
+  formatMemoryForTutorPrompt,
+  getStudentLearningProfile,
+  maybeCompressSessionMemory,
+  updateProfileFromEvaluation,
+} from './src/server/memory.ts';
+import {
+  canEncryptTokens,
+  decryptSecret,
+  encryptSecret,
+} from './src/server/crypto.ts';
+import {
+  MoodleApiError,
+  fetchMoodleCourseResources,
+  fetchMoodleEnrolledCourses,
+  verifyMoodleConnection,
+} from './src/server/moodle.ts';
+import {
   AIConfigError,
   classifyDocumentWithAI,
   embedTexts,
+  extractModulesFromTimetable,
   generateFlashcardsFromChunks,
   generateQuizOrExamFromChunks,
   generateStructuredStudyNotes,
@@ -45,6 +76,7 @@ import {
   transcribeAudioBuffer,
 } from './src/server/gemini.ts';
 import { heuristicClassifyDocument } from './src/utils/classify.ts';
+import { validatePublicMoodleUrl } from './src/utils/memoryLogic.ts';
 import { chunkDocumentText, hybridRetrieve } from './src/utils/rag.ts';
 import { reviewFlashcardSM2, type SM2Quality } from './src/utils/sm2.ts';
 
@@ -62,7 +94,6 @@ const upload = multer({
   },
 });
 
-// Resolve DB user record once per authenticated API request
 async function ensureDbUser(req: AuthRequest): Promise<number> {
   if (req.dbUserId) return req.dbUserId;
   const user = await getOrCreateUser(
@@ -88,27 +119,29 @@ function handleError(res: Response, err: unknown, fallback = 'Request failed') {
   res.status(500).json({ error: msg });
 }
 
-// Public health/status endpoint (no sensitive internals)
+// Public health/status endpoint (no secrets or internals)
 app.get('/api/status', (_req: Request, res: Response) => {
   res.json({
     ok: true,
     aiConfigured: hasGeminiKey(),
+    aiStatus: getPublicAiStatus(hasGeminiKey()),
     storage: 'postgresql',
   });
 });
 
-// Workspace bootstrap (strictly per authenticated student)
+// Workspace bootstrap (strictly isolated to authenticated student)
 app.get('/api/workspace', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const userId = await ensureDbUser(req);
     const data = await getUserWorkspaceData(userId);
     const [moodle, attempts] = await Promise.all([
-      getMoodleConnection(userId),
+      getPublicMoodleConnection(userId),
       getQuizAttemptsForUser(userId),
     ]);
     res.json({
       isDemoPreview: false,
       aiConfigured: hasGeminiKey(),
+      aiStatus: getPublicAiStatus(hasGeminiKey()),
       ...data,
       moodleConnection: moodle,
       quizAttempts: attempts,
@@ -118,12 +151,98 @@ app.get('/api/workspace', requireAuth, async (req: AuthRequest, res: Response) =
   }
 });
 
-// Subjects CRUD
+// AI Usage summary for Settings / cost monitoring
+app.get('/api/usage', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = await ensureDbUser(req);
+    const summary = await getAiUsageSummary(userId);
+    res.json({
+      ...summary,
+      aiStatus: getPublicAiStatus(hasGeminiKey()),
+    });
+  } catch (err) {
+    handleError(res, err, 'Failed to load AI usage summary');
+  }
+});
+
+// Onboarding completion & university profile
+const onboardingSchema = z.object({
+  onboardingMode: z.enum(['moodle', 'manual']),
+  universityName: z.string().trim().max(140).optional().default(''),
+  academicLevel: z.string().trim().max(100).optional().default(''),
+});
+
+app.post('/api/onboarding/complete', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = await ensureDbUser(req);
+    const parsed = onboardingSchema.parse(req.body);
+    const [updated] = await db
+      .update(users)
+      .set({
+        onboardingCompleted: true,
+        onboardingMode: parsed.onboardingMode,
+        universityName: parsed.universityName,
+        academicLevel: parsed.academicLevel,
+      })
+      .where(eq(users.id, userId))
+      .returning({
+        id: users.id,
+        email: users.email,
+        displayName: users.displayName,
+        preferredLanguage: users.preferredLanguage,
+        onboardingCompleted: users.onboardingCompleted,
+        onboardingMode: users.onboardingMode,
+        universityName: users.universityName,
+        academicLevel: users.academicLevel,
+      });
+    res.json({ userProfile: updated });
+  } catch (err) {
+    handleError(res, err, 'Failed to save onboarding settings');
+  }
+});
+
+// Optional timetable upload during manual onboarding (extracts candidate modules for student confirmation)
+app.post('/api/onboarding/timetable', requireAuth, upload.single('file'), async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = await ensureDbUser(req);
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: 'Please select a timetable or syllabus file.' });
+      return;
+    }
+    const extracted = await extractDocumentContent(file.buffer, file.originalname, file.mimetype);
+    if (!extracted.fullText || extracted.wordCount < 5) {
+      res.status(400).json({ error: 'Could not read enough text from that timetable file. You can add modules manually instead.' });
+      return;
+    }
+    if (!hasGeminiKey()) {
+      res.status(503).json({
+        error: 'Automatic module extraction requires GEMINI_API_KEY on the server. Add your modules manually below.',
+        code: 'AI_NOT_CONFIGURED',
+      });
+      return;
+    }
+    const modules = await extractModulesFromTimetable(extracted.fullText);
+    await logAiUsage({
+      userId,
+      service: 'gemini_light',
+      model: AI_CONFIG.geminiLightModel,
+      promptTokens: Math.ceil(extracted.fullText.slice(0, 8000).length / 4),
+      completionTokens: Math.ceil(JSON.stringify(modules).length / 4),
+    });
+    res.json({ modules, wordCount: extracted.wordCount });
+  } catch (err) {
+    handleError(res, err, 'Failed to parse timetable');
+  }
+});
+
+// Subjects / Modules CRUD
 const subjectSchema = z.object({
   name: z.string().trim().min(1).max(100),
   code: z.string().trim().max(24).optional().default(''),
   description: z.string().trim().max(400).optional().default(''),
   accentColor: z.string().regex(/^#[0-9A-Fa-f]{6}$/).optional().default('#1E3A8A'),
+  selected: z.boolean().optional().default(true),
 });
 
 app.post('/api/subjects', requireAuth, async (req: AuthRequest, res: Response) => {
@@ -136,7 +255,41 @@ app.post('/api/subjects', requireAuth, async (req: AuthRequest, res: Response) =
       .returning();
     res.status(201).json({ subject: created });
   } catch (err) {
-    handleError(res, err, 'Failed to create subject');
+    handleError(res, err, 'Failed to create module');
+  }
+});
+
+app.patch('/api/subjects/:id', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = await ensureDbUser(req);
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Invalid module ID' });
+      return;
+    }
+    const parsed = z
+      .object({
+        name: z.string().trim().min(1).max(100).optional(),
+        code: z.string().trim().max(24).optional(),
+        description: z.string().trim().max(400).optional(),
+        accentColor: z.string().regex(/^#[0-9A-Fa-f]{6}$/).optional(),
+        selected: z.boolean().optional(),
+      })
+      .parse(req.body);
+
+    const [updated] = await db
+      .update(subjects)
+      .set(parsed)
+      .where(and(eq(subjects.id, id), eq(subjects.userId, userId)))
+      .returning();
+
+    if (!updated) {
+      res.status(404).json({ error: 'Module not found' });
+      return;
+    }
+    res.json({ subject: updated });
+  } catch (err) {
+    handleError(res, err, 'Failed to update module');
   }
 });
 
@@ -145,7 +298,7 @@ app.delete('/api/subjects/:id', requireAuth, async (req: AuthRequest, res: Respo
     const userId = await ensureDbUser(req);
     const id = Number(req.params.id);
     if (!Number.isInteger(id)) {
-      res.status(400).json({ error: 'Invalid subject ID' });
+      res.status(400).json({ error: 'Invalid module ID' });
       return;
     }
     const deleted = await db
@@ -153,16 +306,16 @@ app.delete('/api/subjects/:id', requireAuth, async (req: AuthRequest, res: Respo
       .where(and(eq(subjects.id, id), eq(subjects.userId, userId)))
       .returning();
     if (!deleted.length) {
-      res.status(404).json({ error: 'Subject not found' });
+      res.status(404).json({ error: 'Module not found' });
       return;
     }
     res.json({ deleted: true });
   } catch (err) {
-    handleError(res, err, 'Failed to delete subject');
+    handleError(res, err, 'Failed to delete module');
   }
 });
 
-// Multi-file document upload, extraction, duplicate check, classification, chunking, embedding
+// Multi-file document upload, extraction, duplicate check, Jev 1.16 verification, binary storage, chunking & embeddings
 app.post('/api/documents/upload', requireAuth, upload.array('files', 8), async (req: AuthRequest, res: Response) => {
   try {
     const userId = await ensureDbUser(req);
@@ -172,15 +325,23 @@ app.post('/api/documents/upload', requireAuth, upload.array('files', 8), async (
       return;
     }
 
+    const rawSection = req.body?.section === 'exercises' ? 'exercises' : 'lessons';
+    const currentSection: DocumentSection = rawSection;
+
     const rawSubjectId = req.body?.subjectId ? Number(req.body.subjectId) : null;
-    let validSubjectId: number | null = null;
+    let targetSubject: { id: number; name: string; code: string; description: string } | null = null;
     if (rawSubjectId && Number.isInteger(rawSubjectId)) {
       const owns = await db
-        .select({ id: subjects.id })
+        .select({
+          id: subjects.id,
+          name: subjects.name,
+          code: subjects.code,
+          description: subjects.description,
+        })
         .from(subjects)
         .where(and(eq(subjects.id, rawSubjectId), eq(subjects.userId, userId)))
         .limit(1);
-      if (owns.length) validSubjectId = rawSubjectId;
+      if (owns.length) targetSubject = owns[0];
     }
 
     const results: Array<{
@@ -214,28 +375,52 @@ app.post('/api/documents/upload', requireAuth, upload.array('files', 8), async (
           continue;
         }
 
-        // Classification: AI if configured, otherwise honest deterministic heuristic
+        // Inexpensive local pre-filter first
         let classification = heuristicClassifyDocument(file.originalname, extracted.fullText);
         if (hasGeminiKey()) {
           try {
             classification = await classifyDocumentWithAI(file.originalname, extracted.fullText);
           } catch (classErr) {
-            console.error('AI classification failed, using heuristic fallback:', classErr);
+            console.warn('Gemini metadata classification skipped; using heuristic:', classErr instanceof Error ? classErr.message : classErr);
           }
         }
+
+        // Structured document verification via OpenRouter Jev 1.16 Decisions API (or honest local fallback)
+        const jevResult = await classifyDocumentWithJev({
+          userId,
+          filename: file.originalname,
+          textSample: extracted.fullText,
+          contentHash: extracted.contentHash,
+          localDocType: classification.docType,
+          moduleId: targetSubject?.id ?? null,
+          moduleName: targetSubject?.name ?? null,
+          moduleCode: targetSubject?.code,
+          moduleDescription: targetSubject?.description,
+          currentSection,
+        });
+
+        const shouldStoreOriginal = file.buffer.length <= AI_CONFIG.maxStoredFileBytes;
+        const cleanTitle = file.originalname.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim().slice(0, 140);
 
         const [docRow] = await db
           .insert(documents)
           .values({
             userId,
-            subjectId: validSubjectId,
+            subjectId: targetSubject?.id ?? null,
             originalFilename: file.originalname.slice(0, 220),
+            displayTitle: cleanTitle,
+            section: currentSection,
             mimeType: file.mimetype || 'application/octet-stream',
             fileSizeBytes: file.size,
             contentHash: extracted.contentHash,
             docType: classification.docType,
-            classificationConfidence: classification.confidence,
-            classificationNeedsReview: classification.needsReview,
+            classificationConfidence:
+              jevResult.moduleRelevanceProbability ??
+              classification.confidence,
+            classificationNeedsReview: jevResult.needsReview,
+            aiClassification: jevResult,
+            classificationCacheKey: jevResult.cacheKey,
+            hasOriginalFile: shouldStoreOriginal,
             chapter: classification.chapter,
             academicYear: classification.academicYear,
             sourceProvenance: 'manual_upload',
@@ -245,6 +430,16 @@ app.post('/api/documents/upload', requireAuth, upload.array('files', 8), async (
             extractedText: extracted.fullText.slice(0, 200000),
           })
           .returning();
+
+        // Store original bytes in isolated table so in-app PDF viewer renders genuine pages
+        if (shouldStoreOriginal) {
+          await db.insert(documentFiles).values({
+            documentId: docRow.id,
+            userId,
+            mimeType: file.mimetype || 'application/octet-stream',
+            dataBase64: file.buffer.toString('base64'),
+          });
+        }
 
         const chunks = chunkDocumentText(extracted.pages);
         const embeddings = await embedTexts(chunks.slice(0, 80).map((c) => c.content));
@@ -280,6 +475,43 @@ app.post('/api/documents/upload', requireAuth, upload.array('files', 8), async (
     res.status(201).json({ results });
   } catch (err) {
     handleError(res, err, 'Upload failed');
+  }
+});
+
+// Stream original PDF / document bytes safely for integrated viewer (user-isolated)
+app.get('/api/documents/:id/file', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = await ensureDbUser(req);
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Invalid document ID' });
+      return;
+    }
+
+    const [fileRow] = await db
+      .select({
+        mimeType: documentFiles.mimeType,
+        dataBase64: documentFiles.dataBase64,
+        filename: documents.originalFilename,
+      })
+      .from(documentFiles)
+      .innerJoin(documents, eq(documentFiles.documentId, documents.id))
+      .where(and(eq(documentFiles.documentId, id), eq(documentFiles.userId, userId)))
+      .limit(1);
+
+    if (!fileRow) {
+      res.status(404).json({ error: 'Original file binary is not stored for this document.' });
+      return;
+    }
+
+    const buffer = Buffer.from(fileRow.dataBase64, 'base64');
+    res.setHeader('Content-Type', fileRow.mimeType || 'application/octet-stream');
+    res.setHeader('Content-Length', buffer.length);
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Disposition', `inline; filename="${fileRow.filename.replace(/["\r\n]/g, '')}"`);
+    res.send(buffer);
+  } catch (err) {
+    handleError(res, err, 'Failed to stream document file');
   }
 });
 
@@ -321,9 +553,11 @@ app.get('/api/documents/:id', requireAuth, async (req: AuthRequest, res: Respons
   }
 });
 
-// Manual correction of document classification / metadata
+// Rename, move module/section, accept/dismiss warning, or correct classification
 const updateDocSchema = z.object({
   subjectId: z.number().int().nullable().optional(),
+  displayTitle: z.string().trim().min(1).max(160).optional(),
+  section: z.enum(['lessons', 'exercises']).optional(),
   docType: z.enum(['course', 'chapter', 'tp', 'exam', 'correction', 'notes', 'other']).optional(),
   chapter: z.string().trim().max(120).optional(),
   academicYear: z.string().trim().max(40).optional(),
@@ -339,6 +573,7 @@ app.patch('/api/documents/:id', requireAuth, async (req: AuthRequest, res: Respo
       return;
     }
     const parsed = updateDocSchema.parse(req.body);
+
     if (parsed.subjectId) {
       const owns = await db
         .select({ id: subjects.id })
@@ -346,10 +581,11 @@ app.patch('/api/documents/:id', requireAuth, async (req: AuthRequest, res: Respo
         .where(and(eq(subjects.id, parsed.subjectId), eq(subjects.userId, userId)))
         .limit(1);
       if (!owns.length) {
-        res.status(400).json({ error: 'Selected subject does not exist.' });
+        res.status(400).json({ error: 'Selected module does not exist.' });
         return;
       }
     }
+
     const [updated] = await db
       .update(documents)
       .set({
@@ -367,6 +603,66 @@ app.patch('/api/documents/:id', requireAuth, async (req: AuthRequest, res: Respo
     res.json({ document: updated });
   } catch (err) {
     handleError(res, err, 'Failed to update document');
+  }
+});
+
+// Re-run Jev 1.16 verification explicitly (cached by contentHash + module context)
+app.post('/api/documents/:id/reclassify', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = await ensureDbUser(req);
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Invalid document ID' });
+      return;
+    }
+    const [doc] = await db
+      .select()
+      .from(documents)
+      .where(and(eq(documents.id, id), eq(documents.userId, userId)))
+      .limit(1);
+    if (!doc) {
+      res.status(404).json({ error: 'Document not found' });
+      return;
+    }
+
+    let subj: { id: number; name: string; code: string; description: string } | null = null;
+    if (doc.subjectId) {
+      const [found] = await db
+        .select({ id: subjects.id, name: subjects.name, code: subjects.code, description: subjects.description })
+        .from(subjects)
+        .where(and(eq(subjects.id, doc.subjectId), eq(subjects.userId, userId)))
+        .limit(1);
+      if (found) subj = found;
+    }
+
+    const jevResult = await classifyDocumentWithJev({
+      userId,
+      filename: doc.originalFilename,
+      textSample: doc.extractedText,
+      contentHash: doc.contentHash,
+      localDocType: doc.docType as never,
+      moduleId: subj?.id ?? null,
+      moduleName: subj?.name ?? null,
+      moduleCode: subj?.code,
+      moduleDescription: subj?.description,
+      currentSection: (doc.section === 'exercises' ? 'exercises' : 'lessons') as DocumentSection,
+      cachedClassification: doc.aiClassification,
+    });
+
+    const [updated] = await db
+      .update(documents)
+      .set({
+        aiClassification: jevResult,
+        classificationCacheKey: jevResult.cacheKey,
+        classificationNeedsReview: jevResult.needsReview,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(documents.id, id), eq(documents.userId, userId)))
+      .returning();
+
+    res.json({ document: updated });
+  } catch (err) {
+    handleError(res, err, 'Failed to re-check document');
   }
 });
 
@@ -459,7 +755,8 @@ app.get('/api/tutor/sessions/:id', requireAuth, async (req: AuthRequest, res: Re
       res.status(404).json({ error: 'Session not found' });
       return;
     }
-    res.json({ session });
+    const learningProfile = await getStudentLearningProfile(userId, session.subjectId);
+    res.json({ session, learningProfile });
   } catch (err) {
     handleError(res, err, 'Failed to load tutor session');
   }
@@ -478,7 +775,7 @@ app.delete('/api/tutor/sessions/:id', requireAuth, async (req: AuthRequest, res:
   }
 });
 
-// Send message in Tutor or Source-Grounded Q&A mode
+// Send message in AI Tutor with 3-Layer Memory (Layer 1 recent messages, Layer 2 session summary, Layer 3 learning profile)
 app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const userId = await ensureDbUser(req);
@@ -507,7 +804,6 @@ app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest
       if (subj) subjectName = subj.name;
     }
 
-    // Persist student message first
     const [studentMsg] = await db
       .insert(tutorMessages)
       .values({
@@ -521,10 +817,16 @@ app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest
       })
       .returning();
 
-    // Retrieve relevant document passages scoped to this student (and subject if set)
     const candidateChunks = await getRetrievableChunksForUser(userId, sessionData.subjectId);
     const [qEmb] = await embedTexts([`${parsed.message} ${sessionData.title}`]);
     const retrieved = hybridRetrieve(parsed.message, qEmb ?? null, candidateChunks, 5);
+
+    // Load Layer 2 & Layer 3 memory context
+    const learningProfile = await getStudentLearningProfile(userId, sessionData.subjectId);
+    const memoryContext = formatMemoryForTutorPrompt({
+      sessionMemory: sessionData.sessionMemory ?? null,
+      learningProfile,
+    });
 
     const turn = await runTutorTurn({
       mode: sessionData.mode as 'tutor' | 'rag_chat',
@@ -541,6 +843,7 @@ app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest
       studentMessage: parsed.message,
       retrievedChunks: retrieved,
       requestHint: parsed.requestHint,
+      memoryContext,
     });
 
     const [tutorMsg] = await db
@@ -558,7 +861,16 @@ app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest
       })
       .returning();
 
-    // Update mastery evidence honestly when tutor evaluated a real answer
+    // Log rough token estimate for usage visibility
+    await logAiUsage({
+      userId,
+      service: 'gemini_tutor',
+      model: AI_CONFIG.geminiTutorModel,
+      promptTokens: Math.ceil((parsed.message.length + memoryContext.length + retrieved.reduce((s, c) => s + c.content.length, 0)) / 4),
+      completionTokens: Math.ceil(turn.content.length / 4),
+    });
+
+    // Update mastery evidence & Layer 3 profile honestly when tutor evaluates an actual student answer
     let updatedConcept = null;
     if (turn.evaluation && turn.evaluation.verdict !== 'insufficient_answer' && sessionData.subjectId) {
       updatedConcept = await recordConceptEvidence(
@@ -568,7 +880,22 @@ app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest
         '',
         turn.evaluation.verdict === 'correct',
       );
+      await updateProfileFromEvaluation({
+        userId,
+        subjectId: sessionData.subjectId,
+        conceptName: turn.conceptName || sessionData.title,
+        verdict: turn.evaluation.verdict,
+        misconception: turn.evaluation.misconception,
+      });
     }
+
+    // Trigger Layer 2 structured memory summarization when threshold crossed (preserves raw messages!)
+    const updatedMemory = await maybeCompressSessionMemory({
+      userId,
+      sessionId,
+      subjectId: sessionData.subjectId,
+      moduleName: subjectName,
+    });
 
     const [updatedSession] = await db
       .update(tutorSessions)
@@ -581,10 +908,16 @@ app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest
       .where(and(eq(tutorSessions.id, sessionId), eq(tutorSessions.userId, userId)))
       .returning();
 
+    const refreshedProfile = await getStudentLearningProfile(userId, sessionData.subjectId);
+
     res.json({
       studentMessage: studentMsg,
       tutorMessage: tutorMsg,
-      session: updatedSession,
+      session: {
+        ...updatedSession,
+        sessionMemory: updatedMemory ?? updatedSession.sessionMemory,
+      },
+      learningProfile: refreshedProfile,
       updatedConcept,
       retrievedCount: retrieved.length,
     });
@@ -631,13 +964,13 @@ app.post('/api/flashcards/generate', requireAuth, async (req: AuthRequest, res: 
       .where(and(eq(subjects.id, parsed.subjectId), eq(subjects.userId, userId)))
       .limit(1);
     if (!subj) {
-      res.status(404).json({ error: 'Subject not found' });
+      res.status(404).json({ error: 'Module not found' });
       return;
     }
 
     const chunks = await getRetrievableChunksForUser(userId, parsed.subjectId);
     if (chunks.length === 0) {
-      res.status(400).json({ error: 'Upload at least one course document in this subject before generating flashcards.' });
+      res.status(400).json({ error: 'Upload at least one document in this module before generating flashcards.' });
       return;
     }
 
@@ -770,12 +1103,12 @@ app.post('/api/notes/generate', requireAuth, async (req: AuthRequest, res: Respo
       .where(and(eq(subjects.id, parsed.subjectId), eq(subjects.userId, userId)))
       .limit(1);
     if (!subj) {
-      res.status(404).json({ error: 'Subject not found' });
+      res.status(404).json({ error: 'Module not found' });
       return;
     }
     const chunks = await getRetrievableChunksForUser(userId, parsed.subjectId);
     if (chunks.length === 0) {
-      res.status(400).json({ error: 'Upload course documents in this subject before generating study notes.' });
+      res.status(400).json({ error: 'Upload documents in this module before generating study notes.' });
       return;
     }
     const retrieved = parsed.chapter
@@ -846,13 +1179,13 @@ app.post('/api/quizzes/generate', requireAuth, async (req: AuthRequest, res: Res
       .where(and(eq(subjects.id, parsed.subjectId), eq(subjects.userId, userId)))
       .limit(1);
     if (!subj) {
-      res.status(404).json({ error: 'Subject not found' });
+      res.status(404).json({ error: 'Module not found' });
       return;
     }
 
     const chunks = await getRetrievableChunksForUser(userId, parsed.subjectId);
     if (chunks.length === 0) {
-      res.status(400).json({ error: 'Upload course materials in this subject before generating a quiz.' });
+      res.status(400).json({ error: 'Upload materials in this module before generating a quiz.' });
       return;
     }
 
@@ -921,15 +1254,23 @@ app.post('/api/quizzes/:id/submit', requireAuth, async (req: AuthRequest, res: R
       if (q.type === 'mcq') {
         isCorrect = studentAns === target;
       } else {
-        // Honest lexical keyword overlap check for short-answer questions
         const targetWords = target.split(/\W+/).filter((w) => w.length >= 4);
         const matches = targetWords.filter((w) => studentAns.includes(w)).length;
-        isCorrect = studentAns.length >= 4 && (studentAns === target || (targetWords.length > 0 && matches / targetWords.length >= 0.45));
+        isCorrect =
+          studentAns.length >= 4 &&
+          (studentAns === target || (targetWords.length > 0 && matches / targetWords.length >= 0.45));
       }
       if (isCorrect) score += 1;
       feedback[q.id] = { correct: isCorrect, explanation: q.explanation };
       if (quiz.subjectId) {
         await recordConceptEvidence(userId, quiz.subjectId, q.conceptName, '', isCorrect);
+        await updateProfileFromEvaluation({
+          userId,
+          subjectId: quiz.subjectId,
+          conceptName: q.conceptName,
+          verdict: isCorrect ? 'correct' : 'incorrect',
+          misconception: isCorrect ? null : `Review ${q.conceptName} (missed on quiz).`,
+        });
       }
     }
 
@@ -957,11 +1298,11 @@ app.post('/api/quizzes/:id/submit', requireAuth, async (req: AuthRequest, res: R
   }
 });
 
-// Moodle Web Services integration boundary (NEVER stores Moodle passwords!)
+// Moodle Web Services Integration — NEVER stores Moodle passwords!
 app.get('/api/moodle', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const userId = await ensureDbUser(req);
-    const conn = await getMoodleConnection(userId);
+    const conn = await getPublicMoodleConnection(userId);
     res.json({ connection: conn });
   } catch (err) {
     handleError(res, err, 'Failed to load Moodle configuration');
@@ -983,7 +1324,7 @@ app.put('/api/moodle', requireAuth, async (req: AuthRequest, res: Response) => {
       .parse(req.body);
 
     const status = parsed.instanceUrl ? 'configured_unverified' : 'not_configured';
-    const [saved] = await db
+    await db
       .insert(moodleConnections)
       .values({
         userId,
@@ -1003,65 +1344,242 @@ app.put('/api/moodle', requireAuth, async (req: AuthRequest, res: Response) => {
           lastError: null,
           updatedAt: new Date(),
         },
-      })
-      .returning();
+      });
 
-    res.json({ connection: saved });
+    const publicConn = await getPublicMoodleConnection(userId);
+    res.json({ connection: publicConn });
   } catch (err) {
     handleError(res, err, 'Failed to save Moodle configuration');
   }
 });
 
-app.post('/api/moodle/test', requireAuth, async (req: AuthRequest, res: Response) => {
+app.post('/api/moodle/connect', requireAuth, async (req: AuthRequest, res: Response) => {
+  const userId = await ensureDbUser(req);
   try {
-    const userId = await ensureDbUser(req);
-    const conn = await getMoodleConnection(userId);
+    const parsed = z
+      .object({
+        instanceUrl: z.string().trim().min(8).max(260),
+        serviceToken: z.string().trim().min(8).max(512),
+        authMethod: z.enum(['webservice_token', 'oauth_sso']).optional().default('webservice_token'),
+      })
+      .parse(req.body);
+
+    validatePublicMoodleUrl(parsed.instanceUrl);
+    const siteInfo = await verifyMoodleConnection(parsed.instanceUrl, parsed.serviceToken);
+
+    let courses: MoodleCourseSummary[] = [];
+    let courseWarning: string | null = null;
+    if (siteInfo.userId) {
+      try {
+        courses = await fetchMoodleEnrolledCourses(parsed.instanceUrl, parsed.serviceToken, siteInfo.userId);
+      } catch (courseErr) {
+        courseWarning =
+          courseErr instanceof Error
+            ? `Connected to Moodle, though listing courses failed: ${courseErr.message}`
+            : 'Connected to Moodle, though your token may lack permission to list enrolled courses.';
+      }
+    }
+
+    const tokenFields = canEncryptTokens()
+      ? (() => {
+          const enc = encryptSecret(parsed.serviceToken);
+          return {
+            encryptedToken: enc.encrypted,
+            tokenIv: enc.iv,
+            tokenAuthTag: enc.authTag,
+          };
+        })()
+      : {
+          encryptedToken: null,
+          tokenIv: null,
+          tokenAuthTag: null,
+        };
+
+    await db
+      .insert(moodleConnections)
+      .values({
+        userId,
+        instanceUrl: parsed.instanceUrl,
+        siteName: siteInfo.siteName,
+        authMethod: parsed.authMethod,
+        status: 'connected',
+        ...tokenFields,
+        lastCheckedAt: new Date(),
+        lastError: courseWarning,
+        enabledCourses: courses,
+        updatedAt: new Date(),
+      })
+      .onConflictDoUpdate({
+        target: moodleConnections.userId,
+        set: {
+          instanceUrl: parsed.instanceUrl,
+          siteName: siteInfo.siteName,
+          authMethod: parsed.authMethod,
+          status: 'connected',
+          ...tokenFields,
+          lastCheckedAt: new Date(),
+          lastError: courseWarning,
+          enabledCourses: courses,
+          updatedAt: new Date(),
+        },
+      });
+
+    const publicConn = await getPublicMoodleConnection(userId);
+    res.json({
+      connection: publicConn,
+      siteName: siteInfo.siteName,
+      courses,
+      tokenPersisted: canEncryptTokens(),
+      warning: courseWarning,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to connect to Moodle Web Services.';
+    const nextStatus = err instanceof MoodleApiError && err.kind === 'expired_token' ? 'expired' : 'error';
+    await db
+      .update(moodleConnections)
+      .set({ status: nextStatus, lastCheckedAt: new Date(), lastError: msg, updatedAt: new Date() })
+      .where(eq(moodleConnections.userId, userId));
+    res.status(err instanceof MoodleApiError && err.kind === 'expired_token' ? 401 : 502).json({ error: msg });
+  }
+});
+
+// Keep legacy /api/moodle/test endpoint compatible (one-time verification without storing token)
+app.post('/api/moodle/test', requireAuth, async (req: AuthRequest, res: Response) => {
+  const userId = await ensureDbUser(req);
+  try {
+    const conn = await getInternalMoodleConnection(userId);
     if (!conn || !conn.instanceUrl) {
       res.status(400).json({ error: 'Save your institutional HTTPS Moodle URL first.' });
       return;
     }
 
-    const token = typeof req.body?.serviceToken === 'string' ? req.body.serviceToken.trim() : '';
+    const token =
+      typeof req.body?.serviceToken === 'string' && req.body.serviceToken.trim()
+        ? req.body.serviceToken.trim()
+        : conn.encryptedToken && conn.tokenIv && conn.tokenAuthTag && canEncryptTokens()
+          ? decryptSecret(conn.encryptedToken, conn.tokenIv, conn.tokenAuthTag)
+          : '';
+
     if (!token) {
       res.status(400).json({
-        error:
-          'Provide an officially issued Moodle Web Service token for a live check. Tokens are used only for this request and never stored or substituted with passwords.',
+        error: 'Provide an officially issued Moodle Web Service token. Passwords are never requested or stored.',
       });
       return;
     }
 
-    // Validate strict HTTPS & block private loopback/metadata hosts
-    const url = new URL(conn.instanceUrl);
-    if (url.protocol !== 'https:' || /^(localhost|127\.|10\.|192\.168\.|169\.254\.)/.test(url.hostname)) {
-      res.status(400).json({ error: 'Only public institutional HTTPS Moodle hosts are permitted.' });
+    const info = await verifyMoodleConnection(conn.instanceUrl, token);
+    await db
+      .update(moodleConnections)
+      .set({ status: 'connected', siteName: info.siteName, lastCheckedAt: new Date(), lastError: null, updatedAt: new Date() })
+      .where(eq(moodleConnections.userId, userId));
+
+    const publicConn = await getPublicMoodleConnection(userId);
+    res.json({ connection: publicConn, siteName: info.siteName });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Unable to reach Moodle Web Services.';
+    const nextStatus = err instanceof MoodleApiError && err.kind === 'expired_token' ? 'expired' : 'error';
+    await db
+      .update(moodleConnections)
+      .set({ status: nextStatus, lastCheckedAt: new Date(), lastError: msg, updatedAt: new Date() })
+      .where(eq(moodleConnections.userId, userId));
+    res.status(502).json({ error: msg });
+  }
+});
+
+// Import selected Moodle modules into My Courses (and inspect accessible resources)
+app.post('/api/moodle/import-modules', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = await ensureDbUser(req);
+    const parsed = z.object({ courseIds: z.array(z.number().int()).min(1).max(40) }).parse(req.body);
+    const conn = await getInternalMoodleConnection(userId);
+    if (!conn || !conn.instanceUrl) {
+      res.status(400).json({ error: 'Connect your Moodle account before importing modules.' });
       return;
     }
 
-    const endpoint = `${url.origin}${url.pathname.replace(/\/$/, '')}/webservice/rest/server.php?wstoken=${encodeURIComponent(token)}&wsfunction=core_webservice_get_site_info&moodlewsrestformat=json`;
-    const response = await fetch(endpoint, { method: 'GET', signal: AbortSignal.timeout(7000) });
-    if (!response.ok) {
-      throw new Error(`Moodle responded with HTTP ${response.status}. Verify Web Services are enabled by your administrator.`);
-    }
-    const payload = (await response.json()) as { exception?: string; message?: string; sitename?: string };
-    if (payload.exception) {
-      throw new Error(payload.message || 'Moodle rejected the Web Service token.');
+    const palette = ['#1E3A8A', '#0F766E', '#4338CA', '#B45309', '#334155', '#0E7490'];
+    const selectedSet = new Set(parsed.courseIds);
+    const updatedEnabledCourses = conn.enabledCourses.map((c) => ({
+      ...c,
+      selected: selectedSet.has(c.id),
+    }));
+
+    const existingSubjects = await db.select().from(subjects).where(eq(subjects.userId, userId));
+    const existingByMoodleId = new Map<number, number>();
+    for (const s of existingSubjects) {
+      if (s.moodleCourseId) existingByMoodleId.set(s.moodleCourseId, s.id);
     }
 
-    const [updated] = await db
-      .update(moodleConnections)
-      .set({ status: 'connected', lastCheckedAt: new Date(), lastError: null, updatedAt: new Date() })
-      .where(eq(moodleConnections.userId, userId))
-      .returning();
+    const createdModules = [];
+    const resourceCounts: Record<number, number> = {};
+    const hasToken = Boolean(conn.encryptedToken && conn.tokenIv && conn.tokenAuthTag && canEncryptTokens());
+    const token = hasToken
+      ? decryptSecret(conn.encryptedToken!, conn.tokenIv!, conn.tokenAuthTag!)
+      : null;
 
-    res.json({ connection: updated, siteName: payload.sitename || 'Moodle Instance' });
-  } catch (err) {
-    const userId = await ensureDbUser(req);
-    const msg = err instanceof Error ? err.message : 'Unable to reach Moodle Web Services.';
+    let idx = existingSubjects.length;
+    for (const course of conn.enabledCourses.filter((c) => selectedSet.has(c.id))) {
+      if (!existingByMoodleId.has(course.id)) {
+        const [subj] = await db
+          .insert(subjects)
+          .values({
+            userId,
+            name: course.fullName.slice(0, 100),
+            code: course.shortName.slice(0, 24),
+            description: (course.summary || '').slice(0, 400),
+            accentColor: palette[idx % palette.length],
+            moodleCourseId: course.id,
+            moodleImported: true,
+            selected: true,
+          })
+          .returning();
+        createdModules.push(subj);
+        idx += 1;
+      }
+
+      if (token) {
+        try {
+          const resources = await fetchMoodleCourseResources(conn.instanceUrl, token, course.id);
+          resourceCounts[course.id] = resources.length;
+        } catch {
+          resourceCounts[course.id] = 0;
+        }
+      }
+    }
+
     await db
       .update(moodleConnections)
-      .set({ status: 'error', lastCheckedAt: new Date(), lastError: msg, updatedAt: new Date() })
+      .set({ enabledCourses: updatedEnabledCourses, updatedAt: new Date() })
       .where(eq(moodleConnections.userId, userId));
-    res.status(502).json({ error: msg });
+
+    res.json({ importedModules: createdModules, resourceCounts, enabledCourses: updatedEnabledCourses });
+  } catch (err) {
+    handleError(res, err, 'Failed to import Moodle modules');
+  }
+});
+
+// Disconnect Moodle & wipe encrypted token
+app.delete('/api/moodle/disconnect', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = await ensureDbUser(req);
+    await db
+      .update(moodleConnections)
+      .set({
+        status: 'not_configured',
+        encryptedToken: null,
+        tokenIv: null,
+        tokenAuthTag: null,
+        tokenExpiresAt: null,
+        siteName: null,
+        lastError: null,
+        enabledCourses: [],
+        updatedAt: new Date(),
+      })
+      .where(eq(moodleConnections.userId, userId));
+    const publicConn = await getPublicMoodleConnection(userId);
+    res.json({ disconnected: true, connection: publicConn });
+  } catch (err) {
+    handleError(res, err, 'Failed to disconnect Moodle');
   }
 });
 
@@ -1097,7 +1615,6 @@ app.post('/api/voice/tts', requireAuth, async (req: AuthRequest, res: Response) 
   }
 });
 
-// Concept delete/update helper
 app.delete('/api/concepts/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const userId = await ensureDbUser(req);
@@ -1128,7 +1645,7 @@ async function startServer() {
   }
 
   app.listen(port, '0.0.0.0', () => {
-    console.log(`Studley AI Tutor server listening on http://0.0.0.0:${port}`);
+    console.log(`Duckely server listening on http://0.0.0.0:${port}`);
   });
 }
 

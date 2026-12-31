@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { CitationRef } from '../db/schema.ts';
 import type {
+  LearningProfileRecord,
   SubjectRecord,
   TutorMessageRecord,
   TutorSessionRecord,
@@ -28,6 +29,7 @@ interface TutorWorkspaceViewProps {
   aiConfigured: boolean;
   subjects: SubjectRecord[];
   sessions: TutorSessionRecord[];
+  learningProfiles?: LearningProfileRecord[];
   initialSubjectId: number | null;
   onRefresh: () => Promise<void>;
 }
@@ -37,12 +39,28 @@ export function TutorWorkspaceView({
   aiConfigured,
   subjects,
   sessions,
+  learningProfiles = [],
   initialSubjectId,
   onRefresh,
 }: TutorWorkspaceViewProps) {
-  const [activeSessionId, setActiveSessionId] = useState<number | null>(sessions[0]?.id ?? null);
-  const [activeSession, setActiveSession] = useState<TutorSessionRecord | null>(sessions[0] ?? null);
-  const [messages, setMessages] = useState<TutorMessageRecord[]>(sessions[0]?.messages ?? []);
+  const [selectedModuleFilter, setSelectedModuleFilter] = useState<string>(
+    initialSubjectId ? String(initialSubjectId) : subjects[0]?.id ? String(subjects[0].id) : '',
+  );
+  const filteredSessions = selectedModuleFilter
+    ? sessions.filter((s) => String(s.subjectId ?? '') === selectedModuleFilter)
+    : sessions;
+
+  const [activeSessionId, setActiveSessionId] = useState<number | null>(
+    filteredSessions[0]?.id ?? sessions[0]?.id ?? null,
+  );
+  const [activeSession, setActiveSession] = useState<TutorSessionRecord | null>(
+    filteredSessions[0] ?? sessions[0] ?? null,
+  );
+  const [activeProfile, setActiveProfile] = useState<LearningProfileRecord | null>(null);
+  const [inspectorTab, setInspectorTab] = useState<'sources' | 'memory'>('sources');
+  const [messages, setMessages] = useState<TutorMessageRecord[]>(
+    filteredSessions[0]?.messages ?? sessions[0]?.messages ?? [],
+  );
   const [loadingSession, setLoadingSession] = useState(false);
 
   const [newTitle, setNewTitle] = useState('');
@@ -72,6 +90,7 @@ export function TutorWorkspaceView({
   useEffect(() => {
     if (initialSubjectId) {
       setNewSubjectId(String(initialSubjectId));
+      setSelectedModuleFilter(String(initialSubjectId));
     }
   }, [initialSubjectId]);
 
@@ -85,12 +104,18 @@ export function TutorWorkspaceView({
     if (!activeSessionId) {
       setActiveSession(null);
       setMessages([]);
+      setActiveProfile(null);
       return;
     }
     if (isDemoPreview) {
       const found = sessions.find((s) => s.id === activeSessionId) ?? sessions[0] ?? null;
       setActiveSession(found);
       setMessages(found?.messages ?? []);
+      setActiveProfile(
+        found?.subjectId
+          ? learningProfiles.find((p) => p.subjectId === found.subjectId) ?? null
+          : null,
+      );
       const lastCited = [...(found?.messages ?? [])].reverse().find((m) => m.citations.length > 0)?.citations[0] ?? null;
       setSelectedCitation(lastCited);
       return;
@@ -105,6 +130,7 @@ export function TutorWorkspaceView({
         if (data.session) {
           setActiveSession(data.session);
           setMessages(data.session.messages || []);
+          setActiveProfile(data.learningProfile ?? null);
           const msgs: TutorMessageRecord[] = data.session.messages || [];
           const lastCited = [...msgs].reverse().find((m) => m.citations.length > 0)?.citations[0] ?? null;
           setSelectedCitation(lastCited);
@@ -120,7 +146,7 @@ export function TutorWorkspaceView({
     return () => {
       cancelled = true;
     };
-  }, [activeSessionId, isDemoPreview, sessions]);
+  }, [activeSessionId, isDemoPreview, sessions, learningProfiles]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -192,6 +218,7 @@ export function TutorWorkspaceView({
       if (!res.ok) throw new Error(data.error || 'Tutor request failed.');
       setMessages((prev) => [...prev, data.studentMessage, data.tutorMessage]);
       setActiveSession(data.session);
+      if (data.learningProfile) setActiveProfile(data.learningProfile);
       if (data.tutorMessage?.citations?.length > 0) {
         setSelectedCitation(data.tutorMessage.citations[0]);
       }
@@ -304,19 +331,42 @@ export function TutorWorkspaceView({
     <div className="h-[calc(100vh-112px)] min-h-[600px] grid grid-cols-1 lg:grid-cols-[230px_minmax(0,1fr)_275px] gap-4">
       {/* Left Pane: Sessions List */}
       <aside className="flex flex-col rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] overflow-hidden">
-        <div className="p-4 border-b border-[#E4E7EC] dark:border-[#222E3F] flex items-center justify-between gap-2">
-          <h2 className="font-serif text-base font-semibold text-[#0F172A] dark:text-white">
-            Sessions
-          </h2>
-          <button
-            type="button"
-            onClick={() => setShowComposer((p) => !p)}
-            aria-label="New tutoring session"
-            className="px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] inline-flex items-center gap-1 whitespace-nowrap"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            New
-          </button>
+        <div className="p-4 border-b border-[#E4E7EC] dark:border-[#222E3F] space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-serif text-base font-semibold text-[#0F172A] dark:text-white">
+              Sessions
+            </h2>
+            <button
+              type="button"
+              onClick={() => setShowComposer((p) => !p)}
+              aria-label="New tutoring session"
+              className="px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] inline-flex items-center gap-1 whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              New
+            </button>
+          </div>
+          <div>
+            <label htmlFor="tutor-module-filter" className="block text-[11px] font-medium text-[#64748B] dark:text-[#94A3B8] mb-1">
+              Module
+            </label>
+            <select
+              id="tutor-module-filter"
+              value={selectedModuleFilter}
+              onChange={(e) => {
+                setSelectedModuleFilter(e.target.value);
+                setNewSubjectId(e.target.value);
+              }}
+              className="w-full px-2.5 py-1.5 text-xs rounded-md border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white"
+            >
+              <option value="">All modules</option>
+              {subjects.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
         {showComposer && (
@@ -383,12 +433,14 @@ export function TutorWorkspaceView({
         )}
 
         <div className="flex-1 overflow-y-auto divide-y divide-[#E4E7EC] dark:divide-[#222E3F]">
-          {sessions.length === 0 ? (
+          {filteredSessions.length === 0 ? (
             <p className="p-4 text-xs text-[#64748B] dark:text-[#94A3B8]">
-              Create a session to learn a concept step by step or ask cited questions about your courses.
+              {selectedModuleFilter
+                ? 'No sessions for this module yet. Click New to start studying it.'
+                : 'Create a session to learn a concept step by step or ask cited questions about your courses.'}
             </p>
           ) : (
-            sessions.map((s) => {
+            filteredSessions.map((s) => {
               const active = s.id === activeSessionId;
               return (
                 <div
@@ -675,43 +727,120 @@ export function TutorWorkspaceView({
         </form>
       </section>
 
-      {/* Right Pane: Live Source Evidence Inspector */}
+      {/* Right Pane: Sources & 3-Layer Memory Inspector */}
       <aside className="flex flex-col rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] overflow-hidden min-w-0">
-        <div className="p-4 border-b border-[#E4E7EC] dark:border-[#222E3F]">
-          <h2 className="font-serif text-base font-semibold text-[#0F172A] dark:text-white">
-            Source Inspector
-          </h2>
-          <p className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-0.5">
-            Click any [S#] citation to verify the passage.
-          </p>
+        <div className="px-4 pt-3 border-b border-[#E4E7EC] dark:border-[#222E3F] flex items-center gap-5">
+          <button
+            type="button"
+            onClick={() => setInspectorTab('sources')}
+            className={`pb-2.5 text-xs font-semibold border-b-2 transition-colors ${
+              inspectorTab === 'sources'
+                ? 'border-[#1E3A8A] text-[#1E3A8A] dark:border-[#60A5FA] dark:text-[#60A5FA]'
+                : 'border-transparent text-[#64748B] hover:text-[#0F172A] dark:hover:text-white'
+            }`}
+          >
+            Sources
+          </button>
+          <button
+            type="button"
+            onClick={() => setInspectorTab('memory')}
+            className={`pb-2.5 text-xs font-semibold border-b-2 transition-colors ${
+              inspectorTab === 'memory'
+                ? 'border-[#1E3A8A] text-[#1E3A8A] dark:border-[#60A5FA] dark:text-[#60A5FA]'
+                : 'border-transparent text-[#64748B] hover:text-[#0F172A] dark:hover:text-white'
+            }`}
+          >
+            Memory
+          </button>
         </div>
+
         <div className="flex-1 overflow-y-auto p-4">
-          {selectedCitation ? (
-            <div className="space-y-4">
-              <div>
-                <p className="text-xs font-mono text-[#1E3A8A] dark:text-[#60A5FA] mb-1">
-                  {selectedCitation.docType.toUpperCase()} · {selectedCitation.pageNumber ? `Page ${selectedCitation.pageNumber}` : 'Section'}
+          {inspectorTab === 'sources' ? (
+            selectedCitation ? (
+              <div className="space-y-4">
+                <div>
+                  <p className="text-xs font-mono text-[#1E3A8A] dark:text-[#60A5FA] mb-1">
+                    {selectedCitation.docType.toUpperCase()} · {selectedCitation.pageNumber ? `Page ${selectedCitation.pageNumber}` : 'Section'}
+                  </p>
+                  <h3 className="text-sm font-semibold text-[#0F172A] dark:text-white [overflow-wrap:anywhere]">
+                    {selectedCitation.documentName}
+                  </h3>
+                  {selectedCitation.sectionTitle && (
+                    <p className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-1">
+                      {selectedCitation.sectionTitle}
+                    </p>
+                  )}
+                </div>
+                <div className="p-3.5 rounded-lg bg-[#F8F9FB] dark:bg-[#0C1118] border border-[#E4E7EC] dark:border-[#222E3F] text-sm text-[#1E293B] dark:text-[#E2E8F0] leading-relaxed">
+                  “{selectedCitation.excerpt}”
+                </div>
+                <p className="text-xs font-mono tabular-nums text-[#64748B] dark:text-[#94A3B8]">
+                  Retrieval relevance: {Math.round(selectedCitation.relevanceScore * 100)}%
                 </p>
-                <h3 className="text-sm font-semibold text-[#0F172A] dark:text-white [overflow-wrap:anywhere]">
-                  {selectedCitation.documentName}
+              </div>
+            ) : (
+              <p className="text-xs text-[#64748B] dark:text-[#94A3B8] leading-relaxed">
+                Click any [S#] citation in the conversation to inspect the exact source passage, document name, and page number.
+              </p>
+            )
+          ) : (
+            <div className="space-y-5 text-xs">
+              <div>
+                <h3 className="font-semibold text-[#0F172A] dark:text-white mb-2">
+                  Session memory (Layer 2)
                 </h3>
-                {selectedCitation.sectionTitle && (
-                  <p className="text-xs text-[#64748B] dark:text-[#94A3B8] mt-1">
-                    {selectedCitation.sectionTitle}
+                {activeSession?.sessionMemory ? (
+                  <div className="space-y-3 text-[#475569] dark:text-[#CBD5E1]">
+                    <div>
+                      <p className="font-medium text-[#0F172A] dark:text-white">Demonstrated understood</p>
+                      <p className="mt-0.5">{activeSession.sessionMemory.understoodConcepts.join(', ') || 'None confirmed yet'}</p>
+                    </div>
+                    <div>
+                      <p className="font-medium text-[#0F172A] dark:text-white">Needs attention</p>
+                      <p className="mt-0.5">{activeSession.sessionMemory.difficulties.join(', ') || 'None noted yet'}</p>
+                    </div>
+                    {activeSession.sessionMemory.nextAction && (
+                      <div>
+                        <p className="font-medium text-[#0F172A] dark:text-white">Next step</p>
+                        <p className="mt-0.5">{activeSession.sessionMemory.nextAction}</p>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[#64748B] dark:text-[#94A3B8]">
+                    Structured summary updates automatically after longer exchanges while keeping full chat history intact.
                   </p>
                 )}
               </div>
-              <div className="p-3.5 rounded-lg bg-[#F8F9FB] dark:bg-[#0C1118] border border-[#E4E7EC] dark:border-[#222E3F] text-sm text-[#1E293B] dark:text-[#E2E8F0] leading-relaxed">
-                “{selectedCitation.excerpt}”
+
+              <div className="pt-4 border-t border-[#E4E7EC] dark:border-[#222E3F]">
+                <h3 className="font-semibold text-[#0F172A] dark:text-white mb-2">
+                  Module learning profile (Layer 3)
+                </h3>
+                {activeProfile ? (
+                  <div className="space-y-3 text-[#475569] dark:text-[#CBD5E1]">
+                    <div>
+                      <p className="font-medium text-[#0F172A] dark:text-white">Confirmed strengths</p>
+                      <p className="mt-0.5">{activeProfile.understoodTopics.join(', ') || 'None confirmed yet'}</p>
+                    </div>
+                    <div>
+                      <p className="font-medium text-[#0F172A] dark:text-white">Recurring difficulties</p>
+                      <p className="mt-0.5">{activeProfile.difficulties.join(', ') || 'None recorded'}</p>
+                    </div>
+                    {activeProfile.nextAction && (
+                      <div>
+                        <p className="font-medium text-[#0F172A] dark:text-white">Recommended focus</p>
+                        <p className="mt-0.5">{activeProfile.nextAction}</p>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[#64748B] dark:text-[#94A3B8]">
+                    Built from your actual answers and quizzes inside this module.
+                  </p>
+                )}
               </div>
-              <p className="text-xs font-mono tabular-nums text-[#64748B] dark:text-[#94A3B8]">
-                Retrieval relevance: {Math.round(selectedCitation.relevanceScore * 100)}%
-              </p>
             </div>
-          ) : (
-            <p className="text-xs text-[#64748B] dark:text-[#94A3B8] leading-relaxed">
-              No citation selected yet. When the tutor references your uploaded courses, the exact document name, page number, section, and passage excerpt appear here.
-            </p>
           )}
         </div>
       </aside>

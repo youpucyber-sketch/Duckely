@@ -9,6 +9,7 @@ import type {
 import type { RetrievedChunkResult } from '../utils/rag.ts';
 import type { DocumentType } from '../utils/classify.ts';
 import type { LearningStage } from '../utils/mastery.ts';
+import { AI_CONFIG } from './aiConfig.ts';
 
 const apiKey = process.env['GEMINI_API_KEY'];
 
@@ -78,7 +79,7 @@ export async function embedTexts(texts: string[]): Promise<Array<number[] | null
     for (let i = 0; i < texts.length; i += 10) {
       const slice = texts.slice(i, i + 10);
       const response = await ai.models.embedContent({
-        model: 'gemini-embedding-2',
+        model: AI_CONFIG.geminiEmbeddingModel,
         contents: slice,
       });
       const embeddings = response.embeddings ?? [];
@@ -106,7 +107,7 @@ export async function classifyDocumentWithAI(
 }> {
   ensureKey();
   const interaction = await ai.interactions.create({
-    model: 'gemini-helium',
+    model: AI_CONFIG.geminiLightModel,
     system_instruction:
       'You classify university academic documents strictly from the filename and text sample. NEVER invent a professor name, academic year, or chapter title that does not literally appear in the input. Leave chapter or academicYear as empty string if absent.',
     input: `Filename: ${filename}\n\nDocument excerpt:\n${textSample.slice(0, 2400)}`,
@@ -146,7 +147,7 @@ export async function classifyDocumentWithAI(
 export async function ocrImageWithAI(base64Data: string, mimeType: string): Promise<string> {
   ensureKey();
   const interaction = await ai.interactions.create({
-    model: 'gemini-helium',
+    model: AI_CONFIG.geminiLightModel,
     input: [
       { type: 'image', data: base64Data, mime_type: mimeType },
       {
@@ -181,6 +182,7 @@ export async function runTutorTurn(params: {
   studentMessage: string;
   retrievedChunks: RetrievedChunkResult[];
   requestHint?: boolean;
+  memoryContext?: string;
 }): Promise<TutorTurnOutput> {
   ensureKey();
   const {
@@ -194,42 +196,52 @@ export async function runTutorTurn(params: {
     studentMessage,
     retrievedChunks,
     requestHint,
+    memoryContext,
   } = params;
 
   const sourcesBlock = formatSourcesForPrompt(retrievedChunks);
   const recentHistory = history
-    .slice(-10)
+    .slice(-AI_CONFIG.recentMessagesWindow)
     .map((m) => `${m.role === 'student' ? 'Student' : `Tutor (${m.stage})`}: ${m.content}`)
     .join('\n\n');
 
   const systemInstruction =
     mode === 'rag_chat'
-      ? `You are Studley AI Tutor operating in Source-Grounded Q&A mode for the course "${subjectName}".
-Respond in the language of the student's question (preferred: ${language}).
+      ? `You are Duckely AI Tutor operating in Source-Grounded Q&A mode for the university module "${subjectName}".
+Respond in clear English unless the student explicitly writes in another language (preferred: ${language}).
 GROUNDING RULES (strict):
 - Answer primarily from the provided course sources [S1], [S2], ...
 - Cite sources inline using [S1], [S2] ONLY if the passage genuinely supports the statement.
 - NEVER fabricate document names, page numbers, citations, or official exam solutions.
 - If the provided sources do NOT contain enough information, state that limitation clearly first, set knowledgeOrigin to "general" or "mixed", and clearly separate course facts from supplementary general knowledge.
 - Populate usedSourceIndices with 1-based integers matching ONLY the [S#] passages you relied on.`
-      : `You are Studley AI Tutor, an interactive private academic teacher for "${subjectName}" (focus concept: "${conceptName || 'general course topic'}").
-Respond in the language of the student (preferred: ${language}).
+      : `You are Duckely AI Tutor, a clear, focused university tutor for "${subjectName}" (focus concept: "${conceptName || 'general course topic'}").
+Respond in clear English unless the student explicitly writes in another language (preferred: ${language}).
 PEDAGOGICAL LOOP:
 DIAGNOSE -> EXPLAIN -> DEMONSTRATE -> QUESTION -> EVALUATE -> ADAPT -> PRACTICE -> VALIDATE.
 Current stage: ${currentStage}. Current difficulty: ${difficulty}.
 RULES:
-- NEVER dump long textbook walls of text. Teach ONE focused concept step at a time (concise, warm, rigorous).
+- NEVER dump long textbook walls of text. Teach ONE focused concept step at a time (concise, respectful, clear).
 - Always end with an engaging question or micro-task that checks real reasoning (unless giving a hint requested by the student).
 - Give hints BEFORE revealing complete solutions. If requestHint is true, provide ONLY a progressive hint in hintText and guide the student to try again.
 - When the student answers a previous question, fill the evaluation object honestly (verdict: correct | partial | incorrect | insufficient_answer, pinpoint any misconception, recommend difficultyAdjustment and masteryDelta: +1 for correct independent answer, 0 for partial/unclear, -1 for incorrect).
+- Never claim a student mastered a topic simply because you explained it — require demonstrated reasoning.
 - Use examples from the student's uploaded documents whenever available.
 - Cite sources inline using [S1], [S2] ONLY from the provided sources block. Never fabricate citations.
-- Distinguish clearly between uploaded document facts and supplementary general knowledge via knowledgeOrigin ("documents" | "mixed" | "general"). If no sources match, explicitly note that uploaded materials lack coverage for this point.`;
+- Distinguish clearly between uploaded document facts and supplementary general knowledge via knowledgeOrigin ("documents" | "mixed" | "general").`;
 
-  const prompt = `RETRIEVED COURSE SOURCES:\n${sourcesBlock}\n\nCONVERSATION HISTORY:\n${recentHistory || '(Start of session)'}\n\n${requestHint ? 'The student is explicitly asking for a HINT before seeing the full solution.' : ''}\nSTUDENT MESSAGE:\n${studentMessage}`;
+  const prompt = [
+    memoryContext ? memoryContext : '',
+    `RETRIEVED COURSE SOURCES:\n${sourcesBlock}`,
+    `RECENT CONVERSATION (Layer 1):\n${recentHistory || '(Start of session)'}`,
+    requestHint ? 'The student is explicitly asking for a HINT before seeing the full solution.' : '',
+    `STUDENT MESSAGE:\n${studentMessage}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
   const interaction = await ai.interactions.create({
-    model: 'gemini-helium',
+    model: AI_CONFIG.geminiTutorModel,
     system_instruction: systemInstruction,
     input: prompt,
     store: false,
@@ -363,7 +375,7 @@ export async function generateFlashcardsFromChunks(params: {
 }): Promise<Array<{ question: string; answer: string; conceptName: string; sourceCitation: CitationRef | null }>> {
   ensureKey();
   const interaction = await ai.interactions.create({
-    model: 'gemini-helium',
+    model: AI_CONFIG.geminiLightModel,
     system_instruction: `Create concise, high-retention, non-overlapping academic flashcards grounded strictly in the provided course passages. Write in ${params.language}. Set sourceIndex to the 1-based passage index supporting each card (0 if none). Never fabricate definitions absent from the source.`,
     input: `Subject: ${params.subjectName}\nGenerate exactly ${params.count} flashcards.\n\nSOURCES:\n${formatSourcesForPrompt(params.chunks)}`,
     store: false,
@@ -410,7 +422,7 @@ export async function generateQuizOrExamFromChunks(params: {
 }): Promise<QuizQuestion[]> {
   ensureKey();
   const interaction = await ai.interactions.create({
-    model: 'gemini-helium',
+    model: AI_CONFIG.geminiLightModel,
     system_instruction: `Create a ${params.quizType === 'practice_exam' ? 'practice examination' : 'focused study quiz'} for "${params.subjectName}" at ${params.difficulty} level, written in ${params.language}. Mix multiple-choice ("mcq", with 4 distinct options) and short-answer ("short_answer") questions. Provide clear explanations and set sourceIndex to the supporting [S#] passage. Never present this as a prediction of the official exam.`,
     input: `Generate ${params.questionCount} questions strictly grounded in these course passages:\n\n${formatSourcesForPrompt(params.chunks)}`,
     store: false,
@@ -470,7 +482,7 @@ export async function generateStructuredStudyNotes(params: {
 }> {
   ensureKey();
   const interaction = await ai.interactions.create({
-    model: 'gemini-helium',
+    model: AI_CONFIG.geminiLightModel,
     system_instruction: `Create structured, chapter-organized study notes strictly grounded in the provided course passages. Respond in ${params.language}. Cite passages inline as [S1], [S2]. Never invent facts or references not supported by the source.`,
     input: `Subject: ${params.subjectName}\nChapter: ${params.chapter || 'General overview'}\n\nSOURCES:\n${formatSourcesForPrompt(params.chunks)}`,
     store: false,
@@ -522,10 +534,48 @@ export async function generateStructuredStudyNotes(params: {
   };
 }
 
+export async function extractModulesFromTimetable(text: string): Promise<Array<{ name: string; code: string; description: string }>> {
+  ensureKey();
+  const interaction = await ai.interactions.create({
+    model: AI_CONFIG.geminiLightModel,
+    system_instruction:
+      'Extract university modules/courses literally present in this student timetable or syllabus. NEVER invent modules, codes, or professors not present in the text. Return an empty array if no clear courses are found.',
+    input: `TIMETABLE TEXT:\n${text.slice(0, 8000)}`,
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'array',
+        items: {
+          type: 'object',
+          properties: {
+            name: { type: 'string' },
+            code: { type: 'string' },
+            description: { type: 'string' },
+          },
+          required: ['name', 'code', 'description'],
+        },
+      },
+    },
+  });
+
+  const parsed = JSON.parse(interaction.output_text?.trim() || '[]');
+  if (!Array.isArray(parsed)) return [];
+  return parsed
+    .map((item) => ({
+      name: String(item.name || '').trim().slice(0, 100),
+      code: String(item.code || '').trim().slice(0, 24),
+      description: String(item.description || '').trim().slice(0, 200),
+    }))
+    .filter((m) => m.name.length >= 2)
+    .slice(0, 20);
+}
+
 export async function transcribeAudioBuffer(base64Audio: string, mimeType: string): Promise<string> {
   ensureKey();
   const interaction = await audioAi.interactions.create({
-    model: 'gemini-3.5-transcribe',
+    model: AI_CONFIG.geminiTranscribeModel,
     input: [
       {
         type: 'audio',
@@ -534,7 +584,7 @@ export async function transcribeAudioBuffer(base64Audio: string, mimeType: strin
       },
       {
         type: 'text',
-        text: 'Transcribe the student speech verbatim in its original language (English or French). Return only the transcript.',
+        text: 'Transcribe the student speech verbatim in its original language. Return only the transcript.',
       },
     ],
     store: false,
@@ -550,7 +600,7 @@ export async function synthesizeSpeechWav(
   ensureKey();
   const cleanText = text.replace(/[#*_`>[\]]/g, '').slice(0, 1400).trim();
   const interaction = await audioAi.interactions.create({
-    model: 'gemini-3.8-flash-lite-tts',
+    model: AI_CONFIG.geminiTtsModel,
     input: [
       {
         type: 'text',

@@ -1,12 +1,29 @@
 import type {
   CitationRef,
   DefinitionItem,
+  DocumentAiClassification,
+  DocumentSection,
   EvaluationPayload,
   KeyConceptItem,
+  MoodleCourseSummary,
   QuizQuestion,
+  SessionMemoryPayload,
 } from '../db/schema.ts';
 import type { DocumentType } from '../utils/classify.ts';
 import type { LearningStage, MasteryStatus } from '../utils/mastery.ts';
+
+export type NavTab = 'home' | 'courses' | 'tutor' | 'practice' | 'progress' | 'settings';
+
+export interface UserProfileRecord {
+  id: number;
+  email: string;
+  displayName: string;
+  preferredLanguage: string;
+  onboardingCompleted: boolean;
+  onboardingMode: 'pending' | 'moodle' | 'manual';
+  universityName: string;
+  academicLevel: string;
+}
 
 export interface SubjectRecord {
   id: number;
@@ -14,6 +31,9 @@ export interface SubjectRecord {
   code: string;
   description: string;
   accentColor: string;
+  moodleCourseId?: number | null;
+  moodleImported?: boolean;
+  selected?: boolean;
   createdAt: string;
 }
 
@@ -21,12 +41,17 @@ export interface DocumentRecord {
   id: number;
   subjectId: number | null;
   originalFilename: string;
+  displayTitle?: string;
+  section: DocumentSection;
   mimeType: string;
   fileSizeBytes: number;
   contentHash: string;
   docType: DocumentType;
   classificationConfidence: number;
   classificationNeedsReview: boolean;
+  aiClassification?: DocumentAiClassification | null;
+  hasOriginalFile?: boolean;
+  moodleResourceId?: string | null;
   chapter: string;
   academicYear: string;
   sourceProvenance: string;
@@ -75,8 +100,21 @@ export interface TutorSessionRecord {
   learningStage: LearningStage;
   difficulty: 'beginner' | 'intermediate' | 'exam_ready';
   language: string;
+  sessionMemory?: SessionMemoryPayload | null;
+  summaryExchangeCount?: number;
   updatedAt: string;
   messages?: TutorMessageRecord[];
+}
+
+export interface LearningProfileRecord {
+  id: number;
+  subjectId: number;
+  understoodTopics: string[];
+  difficulties: string[];
+  teachingPreferences: string[];
+  topicMastery: Record<string, string>;
+  nextAction: string;
+  updatedAt: string;
 }
 
 export interface FlashcardRecord {
@@ -122,9 +160,32 @@ export interface QuizRecord {
   createdAt: string;
 }
 
+export interface PublicAiStatus {
+  geminiConfigured: boolean;
+  geminiTutorModel: string;
+  geminiLightModel: string;
+  openRouterConfigured: boolean;
+  openRouterJevModel: string;
+  memorySummaryExchangeThreshold: number;
+}
+
+export interface PublicMoodleConnection {
+  id?: number;
+  instanceUrl: string;
+  siteName?: string | null;
+  authMethod: 'webservice_token' | 'oauth_sso';
+  status: 'not_configured' | 'configured_unverified' | 'connected' | 'error' | 'expired';
+  hasStoredToken?: boolean;
+  lastCheckedAt: string | null;
+  lastError: string | null;
+  enabledCourses: MoodleCourseSummary[];
+}
+
 export interface WorkspacePayload {
   isDemoPreview: boolean;
   aiConfigured: boolean;
+  aiStatus?: PublicAiStatus;
+  userProfile?: UserProfileRecord | null;
   subjects: SubjectRecord[];
   documents: DocumentRecord[];
   concepts: ConceptRecord[];
@@ -132,11 +193,13 @@ export interface WorkspacePayload {
   flashcards: FlashcardRecord[];
   notes: StudyNoteRecord[];
   quizzes: QuizRecord[];
+  learningProfiles?: LearningProfileRecord[];
+  moodleConnection?: PublicMoodleConnection | null;
 }
 
 /**
  * Explicitly labeled sample preview workspace used only when a visitor inspects
- * Studley AI Tutor before signing in with Google. All data stays local to the preview.
+ * Duckely before signing in with Google. All data stays local to the preview.
  */
 export function buildSamplePreviewWorkspace(): WorkspacePayload {
   const now = new Date().toISOString();
@@ -165,7 +228,7 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
   const sampleCite3: CitationRef = {
     documentId: 103,
     chunkId: 1003,
-    documentName: 'MATH201_Linear_Algebra_Eigenvalues.md',
+    documentName: 'MATH201_Eigenvalues_Notes.md',
     docType: 'course',
     pageNumber: 1,
     sectionTitle: 'Characteristic Polynomial',
@@ -177,6 +240,24 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
   return {
     isDemoPreview: true,
     aiConfigured: false,
+    aiStatus: {
+      geminiConfigured: false,
+      geminiTutorModel: 'gemini-helium',
+      geminiLightModel: 'gemini-helium',
+      openRouterConfigured: false,
+      openRouterJevModel: 'typesafe/jev-1.16',
+      memorySummaryExchangeThreshold: 10,
+    },
+    userProfile: {
+      id: 0,
+      email: 'preview@duckely.local',
+      displayName: 'Preview Student',
+      preferredLanguage: 'en',
+      onboardingCompleted: true,
+      onboardingMode: 'manual',
+      universityName: 'Sample University',
+      academicLevel: 'Year 2 Undergraduate',
+    },
     subjects: [
       {
         id: 1,
@@ -184,6 +265,8 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
         code: 'CS-204',
         description: 'Normalization, SQL joins, indexing, and ACID transaction isolation.',
         accentColor: '#1E3A8A',
+        moodleImported: false,
+        selected: true,
         createdAt: now,
       },
       {
@@ -192,6 +275,8 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
         code: 'MATH-201',
         description: 'Vector spaces, matrices, determinants, eigenvalues, and diagonalization.',
         accentColor: '#0F766E',
+        moodleImported: false,
+        selected: true,
         createdAt: now,
       },
     ],
@@ -200,12 +285,35 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
         id: 101,
         subjectId: 1,
         originalFilename: 'CS204_Relational_Databases_Ch3.pdf',
+        displayTitle: 'Chapter 3 — Normalization',
+        section: 'lessons',
         mimeType: 'application/pdf',
         fileSizeBytes: 842100,
         contentHash: 'sample-hash-101',
         docType: 'course',
         classificationConfidence: 0.95,
         classificationNeedsReview: false,
+        hasOriginalFile: false,
+        aiClassification: {
+          moduleRelevance: true,
+          moduleRelevanceProbability: 0.95,
+          docCategory: 'lesson',
+          categoryProbabilities: { lesson: 0.92, exercise: 0.05 },
+          contentSufficient: true,
+          contentSufficiencyProbability: 0.97,
+          outcome: 'relevant',
+          confidenceLabel: 'high',
+          explanation: 'Matches "Relational Databases" and is structured as a lesson chapter (sample preview).',
+          suggestedSection: 'lessons',
+          needsReview: false,
+          source: 'local_heuristic',
+          model: null,
+          cacheKey: 'sample-101',
+          classifiedAt: now,
+          cacheHit: false,
+          costUsd: null,
+          localSignals: { keywordOverlap: 0.8, wordCount: 5120, filenameMatchedModule: true },
+        },
         chapter: 'Chapter 3: Normalization',
         academicYear: '2026-2027',
         sourceProvenance: 'manual_upload',
@@ -221,12 +329,35 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
         id: 102,
         subjectId: 1,
         originalFilename: 'CS204_TP3_SQL_Normalization.pdf',
+        displayTitle: 'TP3 — SQL Normalization Exercises',
+        section: 'exercises',
         mimeType: 'application/pdf',
         fileSizeBytes: 294500,
         contentHash: 'sample-hash-102',
         docType: 'tp',
         classificationConfidence: 0.88,
         classificationNeedsReview: false,
+        hasOriginalFile: false,
+        aiClassification: {
+          moduleRelevance: true,
+          moduleRelevanceProbability: 0.89,
+          docCategory: 'exercise',
+          categoryProbabilities: { exercise: 0.88, lesson: 0.08 },
+          contentSufficient: true,
+          contentSufficiencyProbability: 0.94,
+          outcome: 'relevant',
+          confidenceLabel: 'high',
+          explanation: 'Matches "Relational Databases" and belongs in Exercises (sample preview).',
+          suggestedSection: 'exercises',
+          needsReview: false,
+          source: 'local_heuristic',
+          model: null,
+          cacheKey: 'sample-102',
+          classifiedAt: now,
+          cacheHit: false,
+          costUsd: null,
+          localSignals: { keywordOverlap: 0.72, wordCount: 980, filenameMatchedModule: true },
+        },
         chapter: 'Chapter 3: Normalization',
         academicYear: '',
         sourceProvenance: 'manual_upload',
@@ -241,13 +372,36 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
       {
         id: 103,
         subjectId: 2,
-        originalFilename: 'MATH201_Linear_Algebra_Eigenvalues.md',
+        originalFilename: 'MATH201_Eigenvalues_Notes.md',
+        displayTitle: 'Eigenvalues & Characteristic Polynomial',
+        section: 'lessons',
         mimeType: 'text/markdown',
         fileSizeBytes: 18420,
         contentHash: 'sample-hash-103',
         docType: 'course',
-        classificationConfidence: 0.64,
+        classificationConfidence: 0.61,
         classificationNeedsReview: true,
+        hasOriginalFile: false,
+        aiClassification: {
+          moduleRelevance: true,
+          moduleRelevanceProbability: null,
+          docCategory: 'lesson',
+          categoryProbabilities: {},
+          contentSufficient: true,
+          contentSufficiencyProbability: null,
+          outcome: 'uncertain',
+          confidenceLabel: 'low',
+          explanation: 'Example warning: Duckely could not confirm with high confidence where this file fits in "Linear Algebra". Verify its module and section below.',
+          suggestedSection: 'lessons',
+          needsReview: true,
+          source: 'local_heuristic',
+          model: null,
+          cacheKey: 'sample-103',
+          classifiedAt: now,
+          cacheHit: false,
+          costUsd: null,
+          localSignals: { keywordOverlap: 0.42, wordCount: 640, filenameMatchedModule: false },
+        },
         chapter: 'Chapter 4: Eigenvalues',
         academicYear: '',
         sourceProvenance: 'manual_upload',
@@ -314,6 +468,22 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
         nextReviewAt: now,
       },
     ],
+    learningProfiles: [
+      {
+        id: 1,
+        subjectId: 1,
+        understoodTopics: ['First Normal Form (1NF)', 'Composite primary keys'],
+        difficulties: ['Spotting transitive dependencies for 3NF'],
+        teachingPreferences: ['Step-by-step table decomposition examples'],
+        topicMastery: {
+          'First Normal Form (1NF)': 'solid',
+          'Second Normal Form (2NF)': 'developing',
+          'Third Normal Form (3NF)': 'needs_review',
+        },
+        nextAction: 'Practice separating transitive dependencies in a worked 3NF example.',
+        updatedAt: now,
+      },
+    ],
     sessions: [
       {
         id: 501,
@@ -324,6 +494,19 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
         learningStage: 'question',
         difficulty: 'beginner',
         language: 'en',
+        summaryExchangeCount: 1,
+        sessionMemory: {
+          moduleName: 'Relational Databases',
+          topicsCovered: ['Composite keys', 'Second Normal Form (2NF)', 'Partial dependencies'],
+          understoodConcepts: ['Composite primary key in OrderLine'],
+          difficulties: ['Removing partial dependencies cleanly into separate tables'],
+          exercisesAttempted: ['TP3 Exercise 2: OrderLine schema'],
+          evaluationsSummary: ['Correctly identified (order_id, product_id) composite key'],
+          teachingPreferences: ['Concrete table examples'],
+          topicMastery: { 'Composite primary keys': 'solid', 'Second Normal Form (2NF)': 'developing' },
+          nextAction: 'Split OrderLine into two normalized tables.',
+          updatedAt: now,
+        },
         updatedAt: now,
         messages: [
           {
