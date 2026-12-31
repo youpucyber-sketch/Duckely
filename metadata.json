@@ -1,0 +1,6 @@
+{
+  "name": "Studley AI Tutor",
+  "description": "Personal AI-powered academic learning platform with document-grounded RAG citations, a progressive step-by-step tutor, quizzes, spaced-repetition flashcards, study notes, practice exams, and Moodle integration readiness.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
