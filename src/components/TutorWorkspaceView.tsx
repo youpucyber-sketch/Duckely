@@ -92,8 +92,16 @@ export function TutorWorkspaceView({
       : selectedSubject.declaredLevel ?? null
     : null;
 
+  const [optimisticSession, setOptimisticSession] = useState<TutorSessionRecord | null>(null);
+
+  const mergedSessions = (() => {
+    if (!optimisticSession) return sessions;
+    if (sessions.some((s) => s.id === optimisticSession.id)) return sessions;
+    return [optimisticSession, ...sessions];
+  })();
+
   const moduleSessions = selectedSubjectId
-    ? sessions
+    ? mergedSessions
         .filter((s) => s.subjectId === selectedSubjectId)
         .sort((a, b) => {
           const aArchived = a.status === 'archived' ? 1 : 0;
@@ -118,6 +126,9 @@ export function TutorWorkspaceView({
   const [messages, setMessages] = useState<TutorMessageRecord[]>([]);
   const [loadingSession, setLoadingSession] = useState(false);
   const [creatingSession, setCreatingSession] = useState(false);
+  const [initializingSession, setInitializingSession] = useState(false);
+  const [initError, setInitError] = useState<string | null>(null);
+  const [advancingRoadmap, setAdvancingRoadmap] = useState(false);
 
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -139,6 +150,7 @@ export function TutorWorkspaceView({
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const justCreatedSessionIdRef = useRef<number | null>(null);
+  const initializingSessionIdRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (initialSubjectId !== null) {
@@ -147,17 +159,32 @@ export function TutorWorkspaceView({
     }
   }, [initialSubjectId]);
 
-  // Auto-select latest active session (or most recent session) when switching module
+  // Clear optimistic overlay once parent workspace refresh includes the newly created session
+  useEffect(() => {
+    if (optimisticSession && sessions.some((s) => s.id === optimisticSession.id)) {
+      setOptimisticSession(null);
+    }
+  }, [optimisticSession, sessions]);
+
+  // Auto-select latest active session (or most recent session) when switching module.
+  // Guard against resetting a freshly created session before background onRefresh() lands.
   useEffect(() => {
     if (!selectedSubjectId) {
       setActiveSessionId(null);
+      return;
+    }
+    if (
+      activeSessionId !== null &&
+      (justCreatedSessionIdRef.current === activeSessionId ||
+        (activeSession?.id === activeSessionId && activeSession.subjectId === selectedSubjectId))
+    ) {
       return;
     }
     const belongs = moduleSessions.some((s) => s.id === activeSessionId);
     if (!belongs) {
       setActiveSessionId(activeModuleSession?.id ?? moduleSessions[0]?.id ?? null);
     }
-  }, [selectedSubjectId, moduleSessions, activeModuleSession, activeSessionId]);
+  }, [selectedSubjectId, moduleSessions, activeModuleSession, activeSessionId, activeSession?.id, activeSession?.subjectId]);
 
   // Load selected session messages & roadmap (without wiping freshly created opening message!)
   useEffect(() => {
@@ -262,6 +289,63 @@ export function TutorWorkspaceView({
     }
   };
 
+  const resetTransientConversationState = () => {
+    justCreatedSessionIdRef.current = null;
+    initializingSessionIdRef.current = null;
+    setInitializingSession(false);
+    setMessages([]);
+    setInput('');
+    setRevealedHints({});
+    setSelectedCitation(null);
+    setSending(false);
+    setErrorMsg(null);
+    setInitError(null);
+    setRolloverNotice(null);
+    setExpandedMilestoneId(null);
+    setEditingGoal(false);
+    setGoalDraft('');
+  };
+
+  const initializeSession = async (sessionId: number, allowFallback = false) => {
+    if (initializingSessionIdRef.current === sessionId) return;
+    initializingSessionIdRef.current = sessionId;
+    setInitializingSession(true);
+    setInitError(null);
+    try {
+      const res = await authFetch(`/api/tutor/sessions/${sessionId}/init`, {
+        method: 'POST',
+        body: JSON.stringify({ allowFallback }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not prepare the opening tutor message.');
+      }
+      // Only update UI if this session is still the active one
+      if (initializingSessionIdRef.current === sessionId) {
+        if (data.session) {
+          setActiveSession(data.session);
+          setMessages(data.session.messages || []);
+          const msgs: TutorMessageRecord[] = data.session.messages || [];
+          const lastCited =
+            [...msgs].reverse().find((m) => m.citations.length > 0)?.citations[0] ?? null;
+          setSelectedCitation(lastCited);
+        }
+        if (data.roadmap) setActiveRoadmap(data.roadmap);
+        if (data.learningProfile) setActiveProfile(data.learningProfile);
+      }
+      void onRefresh();
+    } catch (err) {
+      if (initializingSessionIdRef.current === sessionId) {
+        setInitError(err instanceof Error ? err.message : 'Could not prepare your learning path.');
+      }
+    } finally {
+      if (initializingSessionIdRef.current === sessionId) {
+        initializingSessionIdRef.current = null;
+        setInitializingSession(false);
+      }
+    }
+  };
+
   const handleNewSession = async () => {
     if (!selectedSubject || creatingSession) return;
     setErrorMsg(null);
@@ -277,22 +361,66 @@ export function TutorWorkspaceView({
         body: JSON.stringify({
           subjectId: selectedSubject.id,
           initIdempotencyKey,
+          deferInit: true,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not start a new session.');
-      setRolloverNotice(null);
-      justCreatedSessionIdRef.current = data.session.id;
-      setActiveSession(data.session);
-      setMessages(data.session.messages || []);
-      if (data.roadmap) setActiveRoadmap(data.roadmap);
+
+      const newSession: TutorSessionRecord = data.session;
+      // 1. Immediately clear all previous conversation state
+      resetTransientConversationState();
+      // 2. Guard auto-select effect & show new session immediately in sidebar
+      justCreatedSessionIdRef.current = newSession.id;
+      setOptimisticSession(newSession);
+      setActiveSession(newSession);
+      setActiveSessionId(newSession.id);
+      setActiveRoadmap(data.roadmap ?? null);
       setInspectorTab('roadmap');
-      setActiveSessionId(data.session.id);
+
+      // 3. Kick off background workspace refresh without blocking or unmounting
       void onRefresh();
+
+      // 4. Generate & persist the opening tutor message & initial roadmap asynchronously
+      if (data.needsInit || !newSession.messages?.length) {
+        void initializeSession(newSession.id, false);
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not start a new session.');
     } finally {
       setCreatingSession(false);
+    }
+  };
+
+  const handleContinueRoadmap = async () => {
+    if (!activeRoadmap || isArchived || advancingRoadmap) return;
+    setErrorMsg(null);
+    if (isDemoPreview) {
+      const next = activeRoadmap.milestones.find((m) => m.status === 'upcoming' || m.status === 'needs_review');
+      if (next) {
+        await handleUpdateMilestoneStatus(next.id, 'in_progress');
+      }
+      return;
+    }
+    setAdvancingRoadmap(true);
+    try {
+      const res = await authFetch(`/api/roadmaps/${activeRoadmap.id}/continue`, {
+        method: 'POST',
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not advance to next milestone.');
+      if (data.roadmap) setActiveRoadmap(data.roadmap);
+      const nextMilestone = data.roadmap?.milestones?.find(
+        (m: RoadmapMilestoneRecord) => m.id === data.nextMilestoneId,
+      );
+      void onRefresh();
+      if (nextMilestone && activeSession) {
+        void sendMessage(`Let's continue with the next roadmap topic: "${nextMilestone.title}".`, false);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not advance to next milestone.');
+    } finally {
+      setAdvancingRoadmap(false);
     }
   };
 
@@ -613,10 +741,9 @@ export function TutorWorkspaceView({
                   key={subj.id}
                   type="button"
                   onClick={() => {
+                    resetTransientConversationState();
                     setSelectedSubjectId(subj.id);
                     setEditingLevel(false);
-                    setRolloverNotice(null);
-                    setErrorMsg(null);
                   }}
                   className="p-5 rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] hover:border-[#1E3A8A] dark:hover:border-[#60A5FA] text-left transition-colors flex flex-col justify-between gap-4"
                 >
@@ -786,7 +913,12 @@ export function TutorWorkspaceView({
                 >
                   <button
                     type="button"
-                    onClick={() => setActiveSessionId(s.id)}
+                    onClick={() => {
+                      if (s.id !== activeSessionId) {
+                        resetTransientConversationState();
+                        setActiveSessionId(s.id);
+                      }
+                    }}
                     className="flex-1 text-left min-w-0"
                   >
                     <p
@@ -969,15 +1101,46 @@ export function TutorWorkspaceView({
               </button>
             </div>
           ) : messages.length === 0 ? (
-            <div className="flex flex-col items-center justify-center h-full text-center px-6 space-y-2">
-              <Loader2 className="w-5 h-5 animate-spin text-[#64748B]" />
-              <p className="font-serif text-base font-medium text-[#0F172A] dark:text-white">
-                Preparing your tutor session…
-              </p>
-              <p className="text-xs text-[#64748B] dark:text-[#94A3B8] max-w-sm">
-                Ask anything about {selectedSubject.name}, paste an exercise you are stuck on, or describe your goal below.
-              </p>
-            </div>
+            initError && activeSession ? (
+              <div className="flex flex-col items-center justify-center h-full text-center px-6 space-y-3">
+                <AlertCircle className="w-6 h-6 text-[#B91C1C] dark:text-[#F87171]" />
+                <p className="font-serif text-base font-medium text-[#0F172A] dark:text-white">
+                  Could not initialize this session
+                </p>
+                <p className="text-xs text-[#64748B] dark:text-[#94A3B8] max-w-sm">
+                  {initError}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={initializingSession}
+                    onClick={() => void initializeSession(activeSession.id, false)}
+                    className="px-4 py-2 text-xs font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] inline-flex items-center gap-1.5 disabled:opacity-60"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Retry initialization
+                  </button>
+                  <button
+                    type="button"
+                    disabled={initializingSession}
+                    onClick={() => void initializeSession(activeSession.id, true)}
+                    className="px-4 py-2 text-xs font-medium rounded-lg border border-[#CBD5E1] dark:border-[#334155] text-[#0F172A] dark:text-white hover:bg-[#F8FAFC] dark:hover:bg-[#1A2433] disabled:opacity-60"
+                  >
+                    Continue with basic welcome
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col items-center justify-center h-full text-center px-6 space-y-2">
+                <Loader2 className="w-5 h-5 animate-spin text-[#1E3A8A] dark:text-[#60A5FA]" />
+                <p className="font-serif text-base font-medium text-[#0F172A] dark:text-white">
+                  {initializingSession ? 'Preparing your learning path…' : 'Preparing your tutor session…'}
+                </p>
+                <p className="text-xs text-[#64748B] dark:text-[#94A3B8] max-w-sm">
+                  Tailoring your opening message for {selectedSubject.name} using your starting level and course files.
+                </p>
+              </div>
+            )
           ) : (
             messages.map((msg) => (
               <div
@@ -1371,15 +1534,32 @@ export function TutorWorkspaceView({
                     </div>
                   </div>
 
-                  {/* Next Recommended Action */}
+                  {/* Next Recommended Action + Continue */}
                   {activeRoadmap.nextRecommendedAction && (
-                    <div className="p-3 rounded-lg bg-[#EFF6FF] dark:bg-[#172554]/35 border border-[#BFDBFE] dark:border-[#1E3A8A]">
-                      <p className="text-[10px] font-semibold uppercase tracking-wide text-[#1E3A8A] dark:text-[#93C5FD]">
-                        Next step
-                      </p>
-                      <p className="mt-1 text-[#0F172A] dark:text-[#E2E8F0] leading-relaxed">
-                        {activeRoadmap.nextRecommendedAction}
-                      </p>
+                    <div className="p-3 rounded-lg bg-[#EFF6FF] dark:bg-[#172554]/35 border border-[#BFDBFE] dark:border-[#1E3A8A] space-y-2">
+                      <div>
+                        <p className="text-[10px] font-semibold uppercase tracking-wide text-[#1E3A8A] dark:text-[#93C5FD]">
+                          Next step
+                        </p>
+                        <p className="mt-1 text-[#0F172A] dark:text-[#E2E8F0] leading-relaxed">
+                          {activeRoadmap.nextRecommendedAction}
+                        </p>
+                      </div>
+                      {!isArchived && activeSession && (
+                        <button
+                          type="button"
+                          disabled={advancingRoadmap || sending}
+                          onClick={() => void handleContinueRoadmap()}
+                          className="w-full px-3 py-1.5 rounded-lg bg-[#1E3A8A] text-white text-[11px] font-medium hover:bg-[#172E6E] inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+                        >
+                          {advancingRoadmap ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <ArrowRight className="w-3 h-3" />
+                          )}
+                          Continue
+                        </button>
+                      )}
                     </div>
                   )}
 
@@ -1458,18 +1638,80 @@ export function TutorWorkspaceView({
                                   Sources: {m.documentRefs.map((d) => d.documentName).join(', ')}
                                 </p>
                               )}
+                              {typeof m.evidenceCount === 'number' && m.evidenceCount > 0 && (
+                                <p className="text-[11px] font-mono tabular-nums text-[#475569] dark:text-[#CBD5E1]">
+                                  Checks: {m.correctCount ?? 0}/{m.evidenceCount} verified correct
+                                </p>
+                              )}
                               {!isArchived && (
                                 <div className="flex flex-wrap gap-1.5 pt-1">
-                                  {m.status !== 'in_progress' && (
-                                    <button
-                                      type="button"
-                                      disabled={busy}
-                                      onClick={() => void handleUpdateMilestoneStatus(m.id, 'in_progress')}
-                                      className="px-2 py-1 rounded border border-[#CBD5E1] dark:border-[#334155] font-medium text-[#0F172A] dark:text-white hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B]"
-                                    >
-                                      Focus here
-                                    </button>
-                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={busy || sending}
+                                    onClick={() => {
+                                      void (async () => {
+                                        if (m.status !== 'in_progress') {
+                                          await handleUpdateMilestoneStatus(m.id, 'in_progress');
+                                        }
+                                        if (activeSession && !isDemoPreview) {
+                                          void sendMessage(`Let's start working on "${m.title}".`, false);
+                                        }
+                                      })();
+                                    }}
+                                    className="px-2 py-1 rounded border border-[#1E3A8A] bg-[#EFF6FF] dark:bg-[#1E3A8A]/25 font-medium text-[#1E3A8A] dark:text-[#93C5FD] hover:opacity-90"
+                                  >
+                                    Start this topic
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy || sending}
+                                    onClick={() => {
+                                      void (async () => {
+                                        if (m.status !== 'in_progress') {
+                                          await handleUpdateMilestoneStatus(m.id, 'in_progress');
+                                        }
+                                        if (activeSession && !isDemoPreview) {
+                                          void sendMessage(
+                                            `Give me a quick diagnostic question to test my understanding of "${m.title}".`,
+                                            false,
+                                          );
+                                        }
+                                      })();
+                                    }}
+                                    className="px-2 py-1 rounded border border-[#CBD5E1] dark:border-[#334155] font-medium text-[#0F172A] dark:text-white hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B]"
+                                  >
+                                    Test me quickly
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy || sending}
+                                    onClick={() => {
+                                      if (activeSession && !isDemoPreview) {
+                                        void sendMessage(
+                                          `Give me a practical exercise to practice "${m.title}" step by step.`,
+                                          false,
+                                        );
+                                      }
+                                    }}
+                                    className="px-2 py-1 rounded border border-[#CBD5E1] dark:border-[#334155] text-[#0F172A] dark:text-white hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B]"
+                                  >
+                                    Practice more
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy || sending}
+                                    onClick={() => {
+                                      if (activeSession && !isDemoPreview) {
+                                        void sendMessage(
+                                          `Let's go deeper on "${m.title}" with harder applications or edge cases.`,
+                                          false,
+                                        );
+                                      }
+                                    }}
+                                    className="px-2 py-1 rounded border border-[#CBD5E1] dark:border-[#334155] text-[#0F172A] dark:text-white hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B]"
+                                  >
+                                    Go deeper
+                                  </button>
                                   {m.status !== 'completed' && m.status !== 'already_familiar' && (
                                     <button
                                       type="button"
@@ -1493,12 +1735,19 @@ export function TutorWorkspaceView({
                                   {m.status !== 'needs_review' && (
                                     <button
                                       type="button"
-                                      disabled={busy}
-                                      onClick={() => void handleUpdateMilestoneStatus(m.id, 'needs_review')}
+                                      disabled={busy || sending}
+                                      onClick={() => {
+                                        void (async () => {
+                                          await handleUpdateMilestoneStatus(m.id, 'needs_review');
+                                          if (activeSession && !isDemoPreview) {
+                                            void sendMessage(`Let's review "${m.title}" again.`, false);
+                                          }
+                                        })();
+                                      }}
                                       className="px-2 py-1 rounded border border-[#CBD5E1] dark:border-[#334155] text-[#B45309] dark:text-[#FBBF24] hover:bg-[#FFFBEB] dark:hover:bg-[#451A03]/30 inline-flex items-center gap-1"
                                     >
                                       <RotateCcw className="w-3 h-3" />
-                                      Review
+                                      Review this
                                     </button>
                                   )}
                                 </div>

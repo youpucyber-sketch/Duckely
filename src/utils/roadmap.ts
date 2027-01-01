@@ -36,6 +36,9 @@ export interface RoadmapMilestoneShape {
   prerequisites: string[];
   documentRefs: MilestoneDocumentRef[];
   status: RoadmapMilestoneStatus;
+  stableKey?: string;
+  evidenceCount?: number;
+  correctCount?: number;
   masteryEvidenceNote: string;
   isSelfReportedFamiliar: boolean;
 }
@@ -214,10 +217,50 @@ export interface AdaptiveMilestoneUpdate {
     | 'mark_needs_review'
     | 'mark_already_familiar'
     | 'mark_skipped_by_student'
-    | 'add_milestone';
+    | 'add_milestone'
+    | 'reorder_milestone'
+    | 'update_description';
   description?: string;
   evidenceNote?: string;
   insertAfterTitle?: string;
+}
+
+export function makeMilestoneStableKey(title: string): string {
+  return title
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+}
+
+/**
+ * Picks the next appropriate milestone to study without forcing skipped/familiar
+ * topics to be repeated. Prioritizes active needs_review, then upcoming after the
+ * current position, then any remaining upcoming/needs_review milestone.
+ */
+export function pickNextRoadmapMilestone<
+  T extends { id: number; position: number; status: string },
+>(milestones: T[], currentMilestoneId: number | null): T | null {
+  const ordered = [...milestones].sort((a, b) => a.position - b.position || a.id - b.id);
+  const currentIdx = currentMilestoneId !== null
+    ? ordered.findIndex((m) => m.id === currentMilestoneId)
+    : -1;
+
+  const afterCurrent = currentIdx >= 0 ? ordered.slice(currentIdx + 1) : ordered;
+  const candidateAfter =
+    afterCurrent.find((m) => m.status === 'needs_review') ||
+    afterCurrent.find((m) => m.status === 'upcoming') ||
+    afterCurrent.find((m) => m.status === 'in_progress');
+  if (candidateAfter) return candidateAfter;
+
+  return (
+    ordered.find((m) => m.id !== currentMilestoneId && m.status === 'in_progress') ||
+    ordered.find((m) => m.id !== currentMilestoneId && m.status === 'needs_review') ||
+    ordered.find((m) => m.id !== currentMilestoneId && m.status === 'upcoming') ||
+    null
+  );
 }
 
 /**

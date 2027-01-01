@@ -86,6 +86,7 @@ import {
 } from './src/utils/memoryLogic.ts';
 import { isClassificationOutdated } from './src/utils/jevDecision.ts';
 import {
+  advanceToNextMilestone,
   applyAdaptiveRoadmapUpdates,
   ensureInitialTutorMessage,
   formatRoadmapForTutorPrompt,
@@ -1011,6 +1012,25 @@ app.patch('/api/roadmaps/:id/milestones/:milestoneId', requireAuth, async (req: 
   }
 });
 
+app.post('/api/roadmaps/:id/continue', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = await ensureDbUser(req);
+    const roadmapId = Number(req.params.id);
+    if (!Number.isInteger(roadmapId)) {
+      res.status(400).json({ error: 'Invalid roadmap ID' });
+      return;
+    }
+    const result = await advanceToNextMilestone({ userId, roadmapId });
+    if (!result.roadmap) {
+      res.status(404).json({ error: 'Roadmap not found' });
+      return;
+    }
+    res.json(result);
+  } catch (err) {
+    handleError(res, err, 'Failed to advance roadmap');
+  }
+});
+
 // Tutor sessions (module-first with automatic readable numbering "Session 1", "Session 2", ...)
 app.post('/api/tutor/sessions', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
@@ -1023,6 +1043,7 @@ app.post('/api/tutor/sessions', requireAuth, async (req: AuthRequest, res: Respo
         difficulty: z.enum(['beginner', 'intermediate', 'exam_ready']).optional(),
         language: z.enum(['en', 'fr']).optional().default('en'),
         initIdempotencyKey: z.string().trim().max(120).optional(),
+        deferInit: z.boolean().optional().default(false),
       })
       .parse(req.body);
 
@@ -1083,6 +1104,25 @@ app.post('/api/tutor/sessions', requireAuth, async (req: AuthRequest, res: Respo
 
     const sessionTitle = parsed.title?.trim() || formatSessionLabel(nextSessionNumber);
 
+    // Preserve previous active tutor session as archived read-only history (never delete messages/summaries)
+    if (parsed.mode === 'tutor' && parsed.subjectId) {
+      await db
+        .update(tutorSessions)
+        .set({
+          status: 'archived',
+          archivedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(tutorSessions.userId, userId),
+            eq(tutorSessions.subjectId, parsed.subjectId),
+            eq(tutorSessions.mode, 'tutor'),
+            eq(tutorSessions.status, 'active'),
+          ),
+        );
+    }
+
     const [created] = await db
       .insert(tutorSessions)
       .values({
@@ -1101,25 +1141,31 @@ app.post('/api/tutor/sessions', requireAuth, async (req: AuthRequest, res: Respo
       .returning();
 
     let firstMessage = null;
-    let roadmap = null;
+    let roadmap = parsed.subjectId ? await getActiveRoadmapForSubject(userId, parsed.subjectId) : null;
     let finalObjectiveStatus = created.objectiveStatus;
     let finalLearningObjective = created.learningObjective;
+    let needsInit = false;
 
     if (parsed.mode === 'tutor' && parsed.subjectId) {
-      const openingResult = await ensureInitialTutorMessage({
-        userId,
-        sessionId: created.id,
-        subjectId: parsed.subjectId,
-        subjectName,
-        declaredLevel,
-        language: parsed.language,
-      });
-      firstMessage = openingResult.firstMessage;
-      roadmap = openingResult.roadmap;
-      finalObjectiveStatus = openingResult.objectiveStatus;
-      finalLearningObjective = openingResult.learningObjective;
-    } else if (parsed.subjectId) {
-      roadmap = await getActiveRoadmapForSubject(userId, parsed.subjectId);
+      if (parsed.deferInit) {
+        // Fast path: return immediately so the UI switches to the new session right away,
+        // then calls POST /api/tutor/sessions/:id/init to generate & persist the opening message.
+        needsInit = true;
+      } else {
+        const openingResult = await ensureInitialTutorMessage({
+          userId,
+          sessionId: created.id,
+          subjectId: parsed.subjectId,
+          subjectName,
+          declaredLevel,
+          language: parsed.language,
+          allowFallbackOnAiError: true,
+        });
+        firstMessage = openingResult.firstMessage;
+        roadmap = openingResult.roadmap ?? roadmap;
+        finalObjectiveStatus = openingResult.objectiveStatus;
+        finalLearningObjective = openingResult.learningObjective;
+      }
     }
 
     res.status(201).json({
@@ -1131,9 +1177,96 @@ app.post('/api/tutor/sessions', requireAuth, async (req: AuthRequest, res: Respo
         messages: firstMessage ? [firstMessage] : [],
       },
       roadmap,
+      needsInit,
     });
   } catch (err) {
     handleError(res, err, 'Failed to create tutor session');
+  }
+});
+
+// Idempotent opening-message & initial-roadmap initialization for a freshly created session
+app.post('/api/tutor/sessions/:id/init', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = await ensureDbUser(req);
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) {
+      res.status(400).json({ error: 'Invalid session ID' });
+      return;
+    }
+    const parsed = z
+      .object({
+        allowFallback: z.boolean().optional().default(false),
+      })
+      .parse(req.body ?? {});
+
+    const session = await getSessionWithMessages(userId, id);
+    if (!session) {
+      res.status(404).json({ error: 'Session not found' });
+      return;
+    }
+
+    if (session.mode !== 'tutor' || !session.subjectId) {
+      const roadmap = session.subjectId
+        ? await getActiveRoadmapForSubject(userId, session.subjectId)
+        : null;
+      res.json({ session, roadmap, aiInitFallback: false });
+      return;
+    }
+
+    // Already initialized — return existing persisted message idempotently
+    if (session.messages.length > 0) {
+      const roadmap = session.roadmapId
+        ? await getRoadmapById(userId, session.roadmapId)
+        : await getActiveRoadmapForSubject(userId, session.subjectId);
+      res.json({ session, roadmap, aiInitFallback: false, alreadyInitialized: true });
+      return;
+    }
+
+    const [subj] = await db
+      .select({ name: subjects.name, declaredLevel: subjects.declaredLevel })
+      .from(subjects)
+      .where(and(eq(subjects.id, session.subjectId), eq(subjects.userId, userId)))
+      .limit(1);
+    if (!subj) {
+      res.status(404).json({ error: 'Module not found for session' });
+      return;
+    }
+
+    let openingResult;
+    try {
+      openingResult = await ensureInitialTutorMessage({
+        userId,
+        sessionId: session.id,
+        subjectId: session.subjectId,
+        subjectName: subj.name,
+        declaredLevel: subj.declaredLevel ?? null,
+        language: session.language || 'en',
+        allowFallbackOnAiError: parsed.allowFallback,
+      });
+    } catch (aiErr) {
+      res.status(502).json({
+        error: formatAiOperationError('Tutor session initialization', aiErr),
+        code: 'AI_INIT_FAILED',
+      });
+      return;
+    }
+
+    const hydrated = await getSessionWithMessages(userId, session.id);
+    const learningProfile = await getStudentLearningProfile(userId, session.subjectId);
+    res.json({
+      session: hydrated ?? {
+        ...session,
+        roadmapId: openingResult.roadmap?.id ?? session.roadmapId,
+        objectiveStatus: openingResult.objectiveStatus,
+        learningObjective: openingResult.learningObjective,
+        messages: openingResult.firstMessage ? [openingResult.firstMessage] : [],
+      },
+      roadmap: openingResult.roadmap,
+      learningProfile,
+      aiInitFallback: Boolean(openingResult.aiInitFallback),
+    });
+  } catch (err) {
+    handleError(res, err, 'Failed to initialize tutor session');
   }
 });
 

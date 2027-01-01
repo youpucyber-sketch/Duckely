@@ -21,15 +21,17 @@ export const LEARNING_STAGES: Array<{
   shortLabel: string;
   description: string;
 }> = [
-  { key: 'diagnose', label: 'Diagnose', shortLabel: '1. Diagnose', description: 'Check prerequisites and starting knowledge.' },
-  { key: 'explain', label: 'Explain', shortLabel: '2. Explain', description: 'Introduce one concept clearly from the basics.' },
-  { key: 'demonstrate', label: 'Demonstrate', shortLabel: '3. Demonstrate', description: 'Work through a concrete example from your courses.' },
-  { key: 'question', label: 'Question', shortLabel: '4. Question', description: 'Ask a targeted check-for-understanding question.' },
-  { key: 'evaluate', label: 'Evaluate', shortLabel: '5. Evaluate', description: 'Analyze your answer and spot any misconceptions.' },
-  { key: 'adapt', label: 'Adapt', shortLabel: '6. Adapt', description: 'Adjust pace, analogy, or difficulty level.' },
-  { key: 'practice', label: 'Practice', shortLabel: '7. Practice', description: 'Apply the concept to an exercise or exam prompt.' },
-  { key: 'validate', label: 'Validate', shortLabel: '8. Validate', description: 'Confirm independent mastery without hints.' },
+  { key: 'diagnose', label: 'Diagnose', shortLabel: 'Diagnose', description: 'Check prerequisites, gaps, and starting knowledge.' },
+  { key: 'explain', label: 'Explain', shortLabel: 'Explain', description: 'Clarify one concept clearly at the right depth.' },
+  { key: 'demonstrate', label: 'Demonstrate', shortLabel: 'Example', description: 'Walk through a concrete example from your courses.' },
+  { key: 'question', label: 'Question', shortLabel: 'Check', description: 'Ask a targeted check-for-understanding question.' },
+  { key: 'evaluate', label: 'Evaluate', shortLabel: 'Evaluate', description: 'Analyze an answer and pinpoint any misconceptions.' },
+  { key: 'adapt', label: 'Adapt', shortLabel: 'Adapt', description: 'Adjust pace, analogy, scaffolding, or difficulty.' },
+  { key: 'practice', label: 'Practice', shortLabel: 'Practice', description: 'Apply the concept to an exercise or exam problem.' },
+  { key: 'validate', label: 'Validate', shortLabel: 'Validate', description: 'Confirm independent mastery without hints.' },
 ];
+
+export const PEDAGOGICAL_TOOLS = LEARNING_STAGES;
 
 export interface MasteryResult {
   masteryScore: number | null;
@@ -85,16 +87,34 @@ export function computeMasteryState(
   };
 }
 
+/**
+ * Adaptive tool selector (NOT a mandatory linear sequence).
+ * Selects a sensible next pedagogical tool only when no AI-chosen tool is provided.
+ */
 export function nextLearningStage(
   current: LearningStage,
   verdict?: 'correct' | 'partial' | 'incorrect' | 'insufficient_answer',
 ): LearningStage {
-  if (current === 'evaluate' && verdict) {
-    if (verdict === 'correct') return 'practice';
-    if (verdict === 'partial') return 'adapt';
+  if (verdict === 'correct') {
+    return current === 'practice' ? 'validate' : 'practice';
+  }
+  if (verdict === 'partial') {
+    return 'adapt';
+  }
+  if (verdict === 'incorrect') {
     return 'explain';
   }
-  const idx = LEARNING_STAGES.findIndex((s) => s.key === current);
-  if (idx < 0 || idx === LEARNING_STAGES.length - 1) return current;
-  return LEARNING_STAGES[idx + 1].key;
+  if (verdict === 'insufficient_answer') {
+    return 'question';
+  }
+  switch (current) {
+    case 'diagnose':
+      return 'explain';
+    case 'question':
+      return 'evaluate';
+    case 'adapt':
+      return 'practice';
+    default:
+      return current;
+  }
 }

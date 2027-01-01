@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   CLASSIFICATION_POLICY_VERSION,
+  JEV_THRESHOLDS,
   buildClassificationCacheKey,
   buildLocalFallbackClassification,
   buildStructuredDocumentSample,
@@ -11,6 +12,7 @@ import {
   isClassificationOutdated,
   normalizeAcademicText,
   parseJevDecisionsResponse,
+  shouldSuggestSectionChange,
 } from './jevDecision.ts';
 import {
   classifyMoodleError,
@@ -37,6 +39,8 @@ import {
   computeRoadmapProgress,
   determineInitialObjectiveMode,
   inferObjectiveKind,
+  makeMilestoneStableKey,
+  pickNextRoadmapMilestone,
   resolveAllowedMilestoneTransition,
   validatePedagogicalAction,
 } from './roadmap.ts';
@@ -451,4 +455,244 @@ test('roadmap objective mode, progress separation, and strict completion guardra
   assert.equal(inferObjectiveKind('Prepare for my final exam next week'), 'exam_prep');
   assert.equal(inferObjectiveKind('Start from scratch with basics'), 'foundations');
 });
+
+test('parseJevDecisionsResponse parses OpenRouter Decisions API v1 noul and choice fields', () => {
+  const high = parseJevDecisionsResponse({
+    id: 'req-jev-001',
+    model: 'typesafe/jev-1.16',
+    answers: {
+      module_relevance: { noul: 0.91 },
+      document_category: {
+        choice: 'lesson',
+        probabilities: { lesson: 0.88, exercise: 0.06, mixed: 0.04, other: 0.02 },
+        confidence: 0.89,
+      },
+      content_sufficient: { noul: 0.96 },
+    },
+  });
+  assert.equal(high.envelopeKey, 'answers');
+  assert.equal(high.requestId, 'req-jev-001');
+  assert.deepEqual(high.topLevelKeys, ['id', 'model', 'answers']);
+  assert.deepEqual(high.answerTypes, {
+    module_relevance: 'noul',
+    content_sufficient: 'noul',
+    document_category: 'choice',
+  });
+  assert.equal(high.moduleRelevance?.answer, true);
+  assert.equal(high.moduleRelevance?.probability, 0.91);
+  assert.equal(high.docCategory?.answer, 'lesson');
+  assert.equal(high.docCategory?.confidence, 0.89);
+  assert.equal(high.contentSufficient?.answer, true);
+  assert.equal(high.unexpectedFields.length, 0);
+
+  const borderline = parseJevDecisionsResponse({
+    answers: {
+      module_relevance: { noul: 0.5 },
+      document_category: { choice: 'unclear', probabilities: { unclear: 0.51 } },
+      content_sufficient: { noul: 0.85 },
+    },
+  });
+  assert.equal(borderline.moduleRelevance?.answer, null);
+  assert.equal(borderline.moduleRelevance?.probability, 0.5);
+  assert.equal(borderline.moduleRelevance?.answerType, 'noul');
+
+  const low = parseJevDecisionsResponse({
+    answers: {
+      module_relevance: { noul: 0.12 },
+      document_category: { choice: 'exercise', probabilities: { exercise: 0.82 } },
+      content_sufficient: { noul: 0.18 },
+    },
+  });
+  assert.equal(low.moduleRelevance?.answer, false);
+  assert.equal(low.moduleRelevance?.probability, 0.12);
+  assert.equal(low.contentSufficient?.answer, false);
+  assert.equal(low.contentSufficient?.probability, 0.18);
+});
+
+test('parseJevDecisionsResponse rejects malformed answers without fabricating negative decisions', () => {
+  const malformed = parseJevDecisionsResponse({
+    id: 'req-bad',
+    answers: {
+      module_relevance: { noul: 'bad' },
+      document_category: { choice: 123 },
+      content_sufficient: { noul: 1.7 },
+    },
+  });
+  assert.equal(malformed.moduleRelevance, null);
+  assert.equal(malformed.docCategory, null);
+  assert.equal(malformed.contentSufficient, null);
+  assert.ok(malformed.unexpectedFields.includes('invalid_module_relevance'));
+  assert.ok(malformed.unexpectedFields.includes('invalid_document_category'));
+  assert.ok(malformed.unexpectedFields.includes('invalid_content_sufficient'));
+
+  const missingEnvelope = parseJevDecisionsResponse('not-an-object');
+  assert.equal(missingEnvelope.envelopeKey, 'none');
+  assert.ok(missingEnvelope.unexpectedFields.includes('missing_answers_envelope'));
+});
+
+test('deriveConservativeOutcome fixes inverted Noul probabilities for relevance and sufficiency', () => {
+  // High P(true) contradicting false must NOT become possible_mismatch
+  const contradicted = deriveConservativeOutcome({
+    wordCount: 300,
+    hasModule: true,
+    moduleRelevance: false,
+    moduleRelevanceProbability: 0.88,
+    contentSufficient: true,
+    contentSufficiencyProbability: 0.9,
+    docCategory: 'lesson',
+    categoryProbability: 0.85,
+  });
+  assert.equal(contradicted.outcome, 'uncertain');
+  assert.equal(contradicted.needsReview, true);
+
+  // Low P(true) below mismatchMaxProb flags possible_mismatch for unrelated readable doc
+  const unrelated = deriveConservativeOutcome({
+    wordCount: 300,
+    hasModule: true,
+    moduleRelevance: false,
+    moduleRelevanceProbability: 0.14,
+    contentSufficient: true,
+    contentSufficiencyProbability: 0.92,
+    docCategory: 'lesson',
+    categoryProbability: 0.82,
+  });
+  assert.equal(unrelated.outcome, 'possible_mismatch');
+  assert.equal(unrelated.needsReview, true);
+
+  // Low P(content_sufficient = true) indicates insufficient content
+  const lowSufficiency = deriveConservativeOutcome({
+    wordCount: 120,
+    hasModule: true,
+    moduleRelevance: true,
+    moduleRelevanceProbability: 0.72,
+    contentSufficient: false,
+    contentSufficiencyProbability: 0.12,
+    docCategory: 'unclear',
+    categoryProbability: 0.25,
+  });
+  assert.equal(lowSufficiency.outcome, 'insufficient_content');
+  assert.equal(lowSufficiency.needsReview, true);
+
+  // High P(content_sufficient = true) stays readable and relevant
+  const highSufficiency = deriveConservativeOutcome({
+    wordCount: 250,
+    hasModule: true,
+    moduleRelevance: true,
+    moduleRelevanceProbability: 0.84,
+    contentSufficient: true,
+    contentSufficiencyProbability: 0.9,
+    docCategory: 'lesson',
+    categoryProbability: 0.81,
+  });
+  assert.equal(highSufficiency.outcome, 'relevant');
+  assert.equal(highSufficiency.needsReview, false);
+
+  // Borderline Noul near 0.5 stays uncertain with needsReview
+  const nearHalf = deriveConservativeOutcome({
+    wordCount: 220,
+    hasModule: true,
+    moduleRelevance: null,
+    moduleRelevanceProbability: 0.5,
+    contentSufficient: true,
+    contentSufficiencyProbability: 0.88,
+    docCategory: 'lesson',
+    categoryProbability: 0.7,
+  });
+  assert.equal(nearHalf.outcome, 'uncertain');
+  assert.equal(nearHalf.needsReview, true);
+});
+
+test('bilingual FR/EN academic variations match Electromagnetism module signals', () => {
+  const signals = computeLocalModuleSignals({
+    filename: 'ELECTROMAGNETISME_Ch1.pdf',
+    displayTitle: 'ELECTROMAGNETISME — Cours complet',
+    textSample:
+      'Maxwell equations describe electric and magnetic fields, Faraday induction, and electromagnetic waves. '.repeat(4),
+    moduleName: 'Electromagnetism',
+    moduleCode: 'PHYS-201',
+    moduleDescription: 'Electric fields, magnetic flux, and Maxwell equations',
+  });
+  assert.equal(signals.filenameMatchedModule, true);
+  assert.equal(signals.titleMatchedModule, true);
+  assert.ok(signals.keywordOverlap >= 0.4, `Expected bilingual overlap >= 0.4, got ${signals.keywordOverlap}`);
+});
+
+test('shouldSuggestSectionChange respects confidence threshold and current section', () => {
+  // Confident lesson in Lessons -> no suggestion
+  assert.equal(
+    shouldSuggestSectionChange({
+      outcome: 'relevant',
+      docCategory: 'lesson',
+      categoryProbability: 0.91,
+      currentSection: 'lessons',
+    }),
+    false,
+  );
+  // Confident exercise in Exercises -> no suggestion
+  assert.equal(
+    shouldSuggestSectionChange({
+      outcome: 'relevant',
+      docCategory: 'exercise',
+      categoryProbability: 0.87,
+      currentSection: 'exercises',
+    }),
+    false,
+  );
+  // Low-confidence opposite category -> no suggestion
+  assert.equal(
+    shouldSuggestSectionChange({
+      outcome: 'relevant',
+      docCategory: 'exercise',
+      categoryProbability: JEV_THRESHOLDS.categorySuggestionMinProb - 0.18,
+      currentSection: 'lessons',
+    }),
+    false,
+  );
+  // High-confidence opposite category -> suggest section move
+  assert.equal(
+    shouldSuggestSectionChange({
+      outcome: 'relevant',
+      docCategory: 'exercise',
+      categoryProbability: 0.82,
+      currentSection: 'lessons',
+    }),
+    true,
+  );
+  // Explanation must not suggest moving when category probability is low
+  const calmMsg = buildStudentClassificationExplanation({
+    outcome: 'relevant',
+    docCategory: 'exercise',
+    categoryProbability: 0.42,
+    moduleName: 'Electromagnetism',
+    currentSection: 'lessons',
+    source: 'jev',
+  });
+  assert.ok(!calmMsg.includes('closer to Exercises'), `Unexpected move hint: ${calmMsg}`);
+  // Unclear category on relevant doc must not warn about wrong module
+  const unclearCategoryMsg = buildStudentClassificationExplanation({
+    outcome: 'relevant',
+    docCategory: 'unclear',
+    categoryProbability: 0.3,
+    moduleName: 'Electromagnetism',
+    currentSection: 'lessons',
+    source: 'jev',
+  });
+  assert.ok(unclearCategoryMsg.includes('Matches "Electromagnetism"'));
+  assert.ok(!unclearCategoryMsg.includes('different topic'));
+});
+
+test('roadmap helpers generate stable keys and auto-advance past familiar or skipped milestones', () => {
+  assert.equal(makeMilestoneStableKey('Équations de Maxwell !'), 'equations-de-maxwell');
+  const milestones = [
+    { id: 1, title: 'Vectors', status: 'completed' as const, position: 0 },
+    { id: 2, title: 'Electrostatics', status: 'already_familiar' as const, position: 1 },
+    { id: 3, title: 'Magnetostatics', status: 'skipped_by_student' as const, position: 2 },
+    { id: 4, title: 'Faraday Law', status: 'needs_review' as const, position: 3 },
+    { id: 5, title: 'Maxwell Equations', status: 'upcoming' as const, position: 4 },
+  ];
+  assert.equal(pickNextRoadmapMilestone(milestones, 2)?.id, 4);
+  const onlyUpcoming = milestones.map((m) => (m.id === 4 ? { ...m, status: 'completed' as const } : m));
+  assert.equal(pickNextRoadmapMilestone(onlyUpcoming, 2)?.id, 5);
+});
+
 

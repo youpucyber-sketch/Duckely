@@ -16,7 +16,34 @@ export { shouldShowDocumentWarning } from './documentReview.ts';
  * Increment whenever classification rules or API response parsing change so stale
  * cached records produced by incompatible logic are cleanly flagged.
  */
-export const CLASSIFICATION_POLICY_VERSION = 'v2-independent-dimensions';
+export const CLASSIFICATION_POLICY_VERSION = 'v3-noul-choice-thresholds';
+
+export interface JevDecisionThresholds {
+  minWordCountForSufficient: number;
+  minWordCountForMismatch: number;
+  contentInsufficientMaxProb: number;
+  relevantMinProb: number;
+  relevantWithLocalMinProb: number;
+  relevantHighConfMinProb: number;
+  mismatchMaxProb: number;
+  mismatchHighConfMaxProb: number;
+  categorySuggestionMinProb: number;
+}
+
+export const JEV_THRESHOLDS: JevDecisionThresholds = {
+  minWordCountForSufficient: 25,
+  minWordCountForMismatch: 60,
+  // Noul P(content_sufficient = true): low probability means unreadable/insufficient
+  contentInsufficientMaxProb: 0.35,
+  // Noul P(module_relevance = true): high = relevant, low = mismatch, middle = uncertain
+  relevantMinProb: 0.62,
+  relevantWithLocalMinProb: 0.52,
+  relevantHighConfMinProb: 0.80,
+  mismatchMaxProb: 0.28,
+  mismatchHighConfMaxProb: 0.20,
+  // Choice probability required before suggesting moving between Lessons and Exercises
+  categorySuggestionMinProb: 0.60,
+};
 
 export interface LocalDocumentSignals {
   keywordOverlap: number; // 0..1 across full document text + title + headings
@@ -29,19 +56,24 @@ export interface LocalDocumentSignals {
 }
 
 export interface ParsedJevNoul {
-  answer: boolean;
+  answer: boolean | null;
   probability: number | null;
   confidence: number | null;
+  answerType: 'noul' | 'boolean' | 'string' | 'invalid';
 }
 
 export interface ParsedJevChoice {
   answer: string;
   probabilities: Record<string, number>;
   confidence: number | null;
+  answerType: 'choice' | 'answer' | 'invalid';
 }
 
 export interface ParsedJevResponse {
   envelopeKey: 'answers' | 'results' | 'none';
+  requestId: string | null;
+  topLevelKeys: string[];
+  answerTypes: Record<string, string>;
   model: string | null;
   costUsd: number | null;
   promptTokens: number;
@@ -77,12 +109,34 @@ function tokenizeSimple(input: string): string[] {
  * ("électromagnétique" / "électromagnétisme", "probabilités" / "probabilité",
  * "orientée" / "orienté") count as genuine evidence without false positives.
  */
+const BILINGUAL_EQUIVALENTS: ReadonlyArray<readonly string[]> = [
+  ['electromagnetism', 'electromagnetisme', 'electromagnetic', 'electromagnetique', 'maxwell'],
+  ['thermodynamics', 'thermodynamique', 'thermodynamic'],
+  ['probability', 'probabilite', 'probabilites', 'probabilities', 'stochastic', 'stochastique'],
+  ['statistics', 'statistique', 'statistiques'],
+  ['algebra', 'algebre', 'eigenvalue', 'eigenvalues', 'valeur', 'propre', 'matrix', 'matrice'],
+  ['calculus', 'analyse', 'integral', 'integrale', 'derivative', 'derivee'],
+  ['algorithm', 'algorithms', 'algorithmique', 'algorithme', 'complexity', 'complexite'],
+  ['database', 'databases', 'bdd', 'sgbd', 'sql', 'relational', 'relationnel'],
+  ['network', 'networks', 'reseau', 'reseaux', 'tcp', 'http'],
+  ['optics', 'optique', 'diffraction', 'interference'],
+  ['mechanics', 'mecanique', 'cinematique', 'kinematics', 'dynamique'],
+  ['quantum', 'quantique', 'schrodinger'],
+  ['chemistry', 'chimie', 'organic', 'organique', 'molecule', 'moleculaire'],
+  ['biology', 'biologie', 'cell', 'cellule', 'mitosis', 'mitose'],
+  ['electronics', 'electronique', 'circuit', 'circuits', 'transistor'],
+  ['programming', 'programmation', 'python', 'java', 'oriented', 'objet'],
+];
+
 function stemsMatch(a: string, b: string): boolean {
   if (a === b) return true;
   if (a.length >= 5 && b.length >= 5) {
     const minLen = Math.min(a.length, b.length);
     const prefixLen = Math.min(8, Math.max(5, Math.floor(minLen * 0.72)));
     if (a.slice(0, prefixLen) === b.slice(0, prefixLen)) return true;
+  }
+  for (const group of BILINGUAL_EQUIVALENTS) {
+    if (group.includes(a) && group.includes(b)) return true;
   }
   return false;
 }
@@ -192,7 +246,13 @@ export function buildClassificationCacheKey(params: {
 export function isClassificationOutdated(classification: DocumentAiClassification | null | undefined): boolean {
   if (!classification) return true;
   if (classification.policyVersion !== CLASSIFICATION_POLICY_VERSION) return true;
-  if (classification.source === 'jev' && classification.moduleRelevance === null) return true;
+  if (
+    classification.source === 'jev' &&
+    classification.moduleRelevance === null &&
+    classification.moduleRelevanceProbability === null
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -281,34 +341,68 @@ function clampProb(value: unknown): number | null {
   return Number(value.toFixed(4));
 }
 
-function parseNoulEntry(entry: unknown): ParsedJevNoul | null {
+function parseNoulEntry(
+  entry: unknown,
+  thresholds: JevDecisionThresholds = JEV_THRESHOLDS,
+): ParsedJevNoul | null {
   if (!entry || typeof entry !== 'object') return null;
   const obj = entry as Record<string, unknown>;
-  let answer: boolean | null = null;
-  if (typeof obj.answer === 'boolean') {
-    answer = obj.answer;
-  } else if (typeof obj.answer === 'string') {
-    const norm = obj.answer.trim().toLowerCase();
-    if (norm === 'true' || norm === 'yes') answer = true;
-    else if (norm === 'false' || norm === 'no') answer = false;
-  }
-  const probability = clampProb(obj.probability);
+
+  // OpenRouter Decisions API v1 documents `noul` as the calibrated probability P(true) in [0, 1].
+  const noulProb = clampProb(obj.noul);
+  const legacyProb = clampProb(obj.probability);
+  const probability = noulProb !== null ? noulProb : legacyProb;
   const confidence = clampProb(obj.confidence);
 
-  // If answer boolean is missing but a calibrated probability exists, do NOT guess near 0.5
-  if (answer === null) {
-    if (probability !== null && probability >= 0.7) answer = true;
-    else if (probability !== null && probability <= 0.3) answer = false;
-    else return null;
+  let answer: boolean | null = null;
+  let answerType: ParsedJevNoul['answerType'] = 'invalid';
+
+  if (typeof obj.answer === 'boolean') {
+    answer = obj.answer;
+    answerType = 'boolean';
+  } else if (typeof obj.answer === 'string') {
+    const norm = obj.answer.trim().toLowerCase();
+    if (norm === 'true' || norm === 'yes') {
+      answer = true;
+      answerType = 'string';
+    } else if (norm === 'false' || norm === 'no') {
+      answer = false;
+      answerType = 'string';
+    }
   }
 
-  return { answer, probability, confidence };
+  if (noulProb !== null && answer === null) {
+    answerType = 'noul';
+    if (noulProb >= thresholds.relevantMinProb) answer = true;
+    else if (noulProb <= thresholds.mismatchMaxProb) answer = false;
+    else answer = null; // Borderline near 0.5 — preserve exact probability as uncertain!
+  } else if (answer === null && legacyProb !== null) {
+    answerType = 'noul';
+    if (legacyProb >= thresholds.relevantMinProb) answer = true;
+    else if (legacyProb <= thresholds.mismatchMaxProb) answer = false;
+    else answer = null;
+  }
+
+  // Must have at least a boolean answer or valid probability in [0, 1]
+  if (answer === null && probability === null) {
+    return null;
+  }
+
+  return { answer, probability, confidence, answerType };
 }
 
 function parseChoiceEntry(entry: unknown): ParsedJevChoice | null {
   if (!entry || typeof entry !== 'object') return null;
   const obj = entry as Record<string, unknown>;
-  const rawAnswer = typeof obj.answer === 'string' ? obj.answer.trim().toLowerCase() : '';
+
+  // OpenRouter Decisions API v1 uses `choice`; legacy shapes may use `answer`.
+  const hasChoice = typeof obj.choice === 'string' && obj.choice.trim().length > 0;
+  const hasAnswer = typeof obj.answer === 'string' && obj.answer.trim().length > 0;
+  const rawAnswer = hasChoice
+    ? (obj.choice as string).trim().toLowerCase()
+    : hasAnswer
+      ? (obj.answer as string).trim().toLowerCase()
+      : '';
   if (!rawAnswer) return null;
 
   const probs: Record<string, number> = {};
@@ -318,22 +412,31 @@ function parseChoiceEntry(entry: unknown): ParsedJevChoice | null {
       if (p !== null) probs[k.trim().toLowerCase()] = p;
     }
   }
+
   return {
     answer: rawAnswer,
     probabilities: probs,
     confidence: clampProb(obj.confidence),
+    answerType: hasChoice ? 'choice' : 'answer',
   };
 }
 
 /**
  * Strictly parses OpenRouter Decisions API v1 responses.
- * Primary envelope is `answers` (per OpenRouter /api/v1/decisions spec); also accepts
- * `results` as a compatibility fallback. Missing/malformed entries return null so
- * downstream code never manufactures false confidence.
+ * Primary envelope is `answers` with `noul` (P(true) in [0,1]) and `choice`
+ * (+ `probabilities` / `confidence`). Also accepts legacy `results` / `answer`
+ * shapes for explicit backward compatibility. Missing or malformed entries return
+ * null so downstream code never manufactures false-looking negative decisions.
  */
-export function parseJevDecisionsResponse(raw: unknown): ParsedJevResponse {
+export function parseJevDecisionsResponse(
+  raw: unknown,
+  thresholds: JevDecisionThresholds = JEV_THRESHOLDS,
+): ParsedJevResponse {
   const empty: ParsedJevResponse = {
     envelopeKey: 'none',
+    requestId: null,
+    topLevelKeys: [],
+    answerTypes: {},
     model: null,
     costUsd: null,
     promptTokens: 0,
@@ -341,11 +444,18 @@ export function parseJevDecisionsResponse(raw: unknown): ParsedJevResponse {
     moduleRelevance: null,
     contentSufficient: null,
     docCategory: null,
-    unexpectedFields: [],
+    unexpectedFields: ['missing_answers_envelope'],
   };
 
-  if (!raw || typeof raw !== 'object') return empty;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return empty;
   const obj = raw as Record<string, unknown>;
+  const topLevelKeys = Object.keys(obj).slice(0, 20);
+  const requestId =
+    typeof obj.id === 'string' && obj.id.trim()
+      ? obj.id.trim()
+      : typeof obj.request_id === 'string' && obj.request_id.trim()
+        ? obj.request_id.trim()
+        : null;
 
   let map: Record<string, unknown> | null = null;
   let envelopeKey: 'answers' | 'results' | 'none' = 'none';
@@ -362,14 +472,24 @@ export function parseJevDecisionsResponse(raw: unknown): ParsedJevResponse {
     unexpectedFields.push('missing_answers_envelope');
   }
 
-  const moduleRelevance = map ? parseNoulEntry(map.module_relevance) : null;
-  const contentSufficient = map ? parseNoulEntry(map.content_sufficient) : null;
+  const moduleRelevance = map ? parseNoulEntry(map.module_relevance, thresholds) : null;
+  const contentSufficient = map ? parseNoulEntry(map.content_sufficient, thresholds) : null;
   const docCategory = map ? parseChoiceEntry(map.document_category) : null;
 
+  const answerTypes: Record<string, string> = {};
   if (map) {
-    if ('module_relevance' in map && !moduleRelevance) unexpectedFields.push('invalid_module_relevance');
-    if ('content_sufficient' in map && !contentSufficient) unexpectedFields.push('invalid_content_sufficient');
-    if ('document_category' in map && !docCategory) unexpectedFields.push('invalid_document_category');
+    if ('module_relevance' in map) {
+      answerTypes.module_relevance = moduleRelevance?.answerType ?? 'invalid';
+      if (!moduleRelevance) unexpectedFields.push('invalid_module_relevance');
+    }
+    if ('content_sufficient' in map) {
+      answerTypes.content_sufficient = contentSufficient?.answerType ?? 'invalid';
+      if (!contentSufficient) unexpectedFields.push('invalid_content_sufficient');
+    }
+    if ('document_category' in map) {
+      answerTypes.document_category = docCategory?.answerType ?? 'invalid';
+      if (!docCategory) unexpectedFields.push('invalid_document_category');
+    }
   }
 
   const usage = obj.usage && typeof obj.usage === 'object' ? (obj.usage as Record<string, unknown>) : null;
@@ -377,6 +497,9 @@ export function parseJevDecisionsResponse(raw: unknown): ParsedJevResponse {
 
   return {
     envelopeKey,
+    requestId,
+    topLevelKeys,
+    answerTypes,
     model: typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : null,
     costUsd,
     promptTokens: usage && typeof usage.prompt_tokens === 'number' ? Math.max(0, Math.round(usage.prompt_tokens)) : 0,
@@ -400,9 +523,34 @@ export function mapCategoryToSuggestedSection(category: JevDocCategory): Documen
   return null;
 }
 
+export function shouldSuggestSectionChange(params: {
+  outcome: ClassificationOutcome;
+  docCategory: JevDocCategory;
+  categoryProbability: number | null;
+  currentSection: DocumentSection;
+  thresholds?: JevDecisionThresholds;
+}): boolean {
+  const t = params.thresholds || JEV_THRESHOLDS;
+  if (params.outcome !== 'relevant') return false;
+  if (params.docCategory !== 'lesson' && params.docCategory !== 'exercise') return false;
+  const suggested = mapCategoryToSuggestedSection(params.docCategory);
+  if (!suggested || suggested === params.currentSection) return false;
+  // Require confident category evidence before suggesting a section move
+  if (params.categoryProbability !== null && params.categoryProbability < t.categorySuggestionMinProb) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Evaluates Dimension A (module relevance) COMPLETELY INDEPENDENTLY from Dimension B
- * (document category: lesson / exercise / mixed / other / unclear).
+ * (document category: lesson / exercise / mixed / other / unclear) and Dimension C
+ * (content sufficiency).
+ *
+ * Noul probability semantics:
+ * - High P(true) (>= relevantMinProb) => likely relevant / sufficient.
+ * - Low P(true) (<= mismatchMaxProb)  => likely irrelevant / insufficient.
+ * - Middle (~0.5)                     => uncertain (never a confident mismatch).
  *
  * `docCategory === 'unclear'` or low category probability MUST NEVER turn a
  * relevant document into `uncertain` or raise a wrong-module warning.
@@ -412,24 +560,32 @@ export function deriveConservativeOutcome(params: {
   hasModule: boolean;
   moduleRelevance: boolean | null;
   moduleRelevanceProbability: number | null;
-  contentSufficient: boolean;
+  contentSufficient: boolean | null;
   contentSufficiencyProbability: number | null;
   docCategory: JevDocCategory;
   categoryProbability: number | null;
   localSignals?: LocalDocumentSignals;
+  thresholds?: JevDecisionThresholds;
 }): {
   outcome: ClassificationOutcome;
   confidenceLabel: 'high' | 'moderate' | 'low';
   needsReview: boolean;
 } {
-  // 1. Insufficient readable content — distinct from subject mismatch
-  if (
-    params.wordCount < 25 ||
-    (!params.contentSufficient && (params.contentSufficiencyProbability ?? 0.5) >= 0.45)
-  ) {
+  const t = params.thresholds || JEV_THRESHOLDS;
+
+  // 1. Insufficient readable content — distinct from subject mismatch.
+  // In Noul semantics, LOW P(content_sufficient = true) indicates insufficient content.
+  const probIndicatesInsufficient =
+    params.contentSufficiencyProbability !== null &&
+    params.contentSufficiencyProbability <= t.contentInsufficientMaxProb;
+  const explicitInsufficient =
+    params.contentSufficient === false &&
+    (params.contentSufficiencyProbability === null || probIndicatesInsufficient);
+
+  if (params.wordCount < t.minWordCountForSufficient || explicitInsufficient || probIndicatesInsufficient) {
     return {
       outcome: 'insufficient_content',
-      confidenceLabel: params.wordCount < 15 ? 'high' : 'moderate',
+      confidenceLabel: params.wordCount < 15 || (params.contentSufficiencyProbability !== null && params.contentSufficiencyProbability <= 0.15) ? 'high' : 'moderate',
       needsReview: true,
     };
   }
@@ -438,21 +594,56 @@ export function deriveConservativeOutcome(params: {
     params.localSignals &&
       (params.localSignals.headingMatchedModule ||
         params.localSignals.titleMatchedModule ||
-        (params.localSignals.filenameMatchedModule && params.localSignals.keywordOverlap >= 0.5) ||
-        params.localSignals.keywordOverlap >= 0.8),
+        (params.localSignals.filenameMatchedModule && params.localSignals.keywordOverlap >= 0.45) ||
+        params.localSignals.keywordOverlap >= 0.75),
   );
 
-  // 2. Module relevance = false -> check if contradictory evidence is genuinely strong
-  if (params.hasModule && params.moduleRelevance === false) {
-    const p = params.moduleRelevanceProbability ?? 0.5;
-    // In Decisions API noul, probability is calibrated P(true) (so false is low p).
-    // Guard against providers returning confidence instead of P(true) by requiring p far from 0.5.
-    const strongIrrelevance = params.wordCount >= 60 && (p <= 0.28 || p >= 0.78);
-    // Do not hard-flag mismatch if strong local headings/keywords directly match the module
+  // 2. Unassigned document (no module chosen yet)
+  if (!params.hasModule) {
+    return {
+      outcome: 'relevant',
+      confidenceLabel: (params.categoryProbability ?? 0.7) >= 0.75 ? 'high' : 'moderate',
+      needsReview: false,
+    };
+  }
+
+  const relProb = params.moduleRelevanceProbability;
+
+  // 3. Module relevance clearly TRUE (or high Noul P(true)) -> RELEVANT regardless of docCategory!
+  if (params.moduleRelevance === true) {
+    const confidentRelevance =
+      relProb === null ||
+      relProb >= t.relevantMinProb ||
+      (relProb >= t.relevantWithLocalMinProb && localStrongMatch);
+
+    if (confidentRelevance) {
+      return {
+        outcome: 'relevant',
+        confidenceLabel: (relProb ?? 0.75) >= t.relevantHighConfMinProb ? 'high' : 'moderate',
+        needsReview: false,
+      };
+    }
+    return {
+      outcome: 'uncertain',
+      confidenceLabel: 'low',
+      needsReview: true,
+    };
+  }
+
+  // 4. Module relevance explicitly FALSE -> ONLY low P(true) counts as strong irrelevance!
+  // A high probability (>= relevantMinProb) contradicts `false` and must be treated as uncertain,
+  // never as a confident mismatch.
+  if (params.moduleRelevance === false) {
+    const p = relProb;
+    const lowProbIndicatesIrrelevance = p !== null && p <= t.mismatchMaxProb;
+    const strongIrrelevance =
+      params.wordCount >= t.minWordCountForMismatch &&
+      (lowProbIndicatesIrrelevance || (p === null && !localStrongMatch));
+
     if (strongIrrelevance && !localStrongMatch) {
       return {
         outcome: 'possible_mismatch',
-        confidenceLabel: p <= 0.2 || p >= 0.85 ? 'high' : 'moderate',
+        confidenceLabel: p !== null && p <= t.mismatchHighConfMaxProb ? 'high' : 'moderate',
         needsReview: true,
       };
     }
@@ -463,31 +654,16 @@ export function deriveConservativeOutcome(params: {
     };
   }
 
-  // 3. Module relevance = true -> RELEVANT regardless of whether docCategory is 'unclear'!
-  if (!params.hasModule) {
+  // 5. Missing/ambiguous moduleRelevance (null, e.g. Noul probability near 0.5):
+  // Never turn missing or borderline responses into false high confidence or mismatch.
+  if (relProb !== null && relProb >= t.relevantMinProb) {
     return {
       outcome: 'relevant',
-      confidenceLabel: (params.categoryProbability ?? 0.7) >= 0.75 ? 'high' : 'moderate',
+      confidenceLabel: relProb >= t.relevantHighConfMinProb ? 'high' : 'moderate',
       needsReview: false,
     };
   }
 
-  if (params.moduleRelevance === true) {
-    const relProb = params.moduleRelevanceProbability;
-    const confidentRelevance =
-      relProb === null || relProb >= 0.6 || (relProb >= 0.52 && localStrongMatch);
-
-    if (confidentRelevance) {
-      return {
-        outcome: 'relevant',
-        confidenceLabel: (relProb ?? 0.75) >= 0.8 ? 'high' : 'moderate',
-        needsReview: false,
-      };
-    }
-  }
-
-  // 4. Missing/unexpected moduleRelevance (null) or weak borderline probability:
-  // Do NOT turn missing API data into false high confidence.
   return {
     outcome: 'uncertain',
     confidenceLabel: 'low',
@@ -498,6 +674,7 @@ export function deriveConservativeOutcome(params: {
 export function buildStudentClassificationExplanation(params: {
   outcome: ClassificationOutcome;
   docCategory: JevDocCategory;
+  categoryProbability?: number | null;
   moduleName: string | null;
   currentSection: DocumentSection;
   source: 'jev' | 'local_heuristic';
@@ -523,8 +700,14 @@ export function buildStudentClassificationExplanation(params: {
   if (params.docCategory === 'unclear') {
     return `Matches ${targetName}${sourceNote}. Kept in ${sectionLabel} because the file type could not be identified clearly.`;
   }
-  const suggested = mapCategoryToSuggestedSection(params.docCategory);
-  if (suggested && suggested !== params.currentSection) {
+  const suggestMove = shouldSuggestSectionChange({
+    outcome: params.outcome,
+    docCategory: params.docCategory,
+    categoryProbability: params.categoryProbability ?? null,
+    currentSection: params.currentSection,
+  });
+  if (suggestMove) {
+    const suggested = mapCategoryToSuggestedSection(params.docCategory);
     const label = suggested === 'lessons' ? 'Lessons' : 'Exercises';
     return `Matches ${targetName}, though its structure looks closer to ${label}${sourceNote}.`;
   }

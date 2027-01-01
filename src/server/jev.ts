@@ -13,6 +13,7 @@ import {
   isClassificationOutdated,
   mapCategoryToSuggestedSection,
   parseJevDecisionsResponse,
+  shouldSuggestSectionChange,
 } from '../utils/jevDecision.ts';
 
 async function callOpenRouterDecisionsWithRetry(
@@ -227,11 +228,11 @@ export async function classifyDocumentWithJev(params: {
         ? categoryProbabilities[docCategory]
         : parsed.docCategory?.confidence ?? null;
 
-    const contentSufficient = parsed.contentSufficient
+    const contentSufficient: boolean | null = parsed.contentSufficient
       ? parsed.contentSufficient.answer
-      : localSignals.wordCount >= 25;
+      : null;
     const contentSufficiencyProbability = parsed.contentSufficient?.probability ?? null;
-    const moduleRelevance =
+    const moduleRelevance: boolean | null =
       params.moduleName && parsed.moduleRelevance ? parsed.moduleRelevance.answer : null;
     const moduleRelevanceProbability =
       params.moduleName && parsed.moduleRelevance ? parsed.moduleRelevance.probability : null;
@@ -248,13 +249,32 @@ export async function classifyDocumentWithJev(params: {
       localSignals,
     });
 
-    // When docCategory === 'unclear', mapCategoryToSuggestedSection returns null so the
-    // student's chosen section is preserved and NEVER raises a section-mismatch warning.
+    // When docCategory === 'unclear' or category probability is low, NEVER raise a section-mismatch warning.
     const suggestedSection = mapCategoryToSuggestedSection(docCategory);
-    const sectionMismatch =
-      outcome === 'relevant' &&
-      docCategory !== 'unclear' &&
-      Boolean(suggestedSection && suggestedSection !== params.currentSection);
+    const sectionMismatch = shouldSuggestSectionChange({
+      outcome,
+      docCategory,
+      categoryProbability: categoryProb,
+      currentSection: params.currentSection,
+    });
+
+    // Sanitized diagnostic record: NEVER logs API keys or private document contents.
+    console.info('[Jev] decision response', {
+      envelopeKey: parsed.envelopeKey,
+      requestId: parsed.requestId,
+      model: parsed.model || model,
+      topLevelKeys: parsed.topLevelKeys,
+      answerTypes: parsed.answerTypes,
+      moduleRelevance,
+      moduleRelevanceProbability,
+      docCategory,
+      categoryProbability: categoryProb,
+      contentSufficient,
+      contentSufficiencyProbability,
+      outcome,
+      sectionMismatch,
+      unexpectedFields: parsed.unexpectedFields,
+    });
 
     await logAiUsage({
       userId: params.userId,
@@ -278,18 +298,19 @@ export async function classifyDocumentWithJev(params: {
       moduleRelevanceProbability,
       docCategory,
       categoryProbabilities,
-      contentSufficient,
+      contentSufficient: contentSufficient ?? localSignals.wordCount >= 25,
       contentSufficiencyProbability,
       outcome,
       confidenceLabel,
       explanation: buildStudentClassificationExplanation({
         outcome,
         docCategory,
+        categoryProbability: categoryProb,
         moduleName: params.moduleName,
         currentSection: params.currentSection,
         source: 'jev',
       }),
-      suggestedSection,
+      suggestedSection: sectionMismatch || docCategory !== 'unclear' ? suggestedSection : null,
       needsReview: needsReview || sectionMismatch,
       source: 'jev',
       model: parsed.model || model,
@@ -301,6 +322,9 @@ export async function classifyDocumentWithJev(params: {
       localSignals,
       diagnostics: {
         envelopeKey: parsed.envelopeKey,
+        requestId: parsed.requestId,
+        topLevelKeys: parsed.topLevelKeys,
+        answerTypes: parsed.answerTypes,
         unexpectedFields: parsed.unexpectedFields,
       },
     };

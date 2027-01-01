@@ -286,7 +286,7 @@ TEACHING RULES:
 - Never claim a concept is mastered merely because you explained it — require actual student reasoning.
 - Use uploaded course documents and cite [S1], [S2] ONLY from the provided sources block. Never fabricate citations.
 - Distinguish uploaded course facts from supplementary general knowledge via knowledgeOrigin ("documents" | "mixed" | "general").
-- Populate roadmapUpdates whenever milestone status or focus should evolve (actions: set_in_progress | mark_completed | mark_needs_review | mark_already_familiar | mark_skipped_by_student | add_milestone).`;
+- Populate roadmapUpdates whenever milestone status or focus should evolve (actions: set_in_progress | mark_completed | mark_needs_review | mark_already_familiar | mark_skipped_by_student | add_milestone | reorder_milestone | update_description). Use insertAfterTitle with add_milestone/reorder_milestone to place prerequisites or follow-ups in the right spot without rewriting the whole roadmap.`;
 
   const prompt = [
     roadmapContext ? roadmapContext : '',
@@ -391,6 +391,8 @@ TEACHING RULES:
                     'mark_already_familiar',
                     'mark_skipped_by_student',
                     'add_milestone',
+                    'reorder_milestone',
+                    'update_description',
                   ],
                 },
                 description: { type: 'string' },
@@ -484,6 +486,8 @@ TEACHING RULES:
     'mark_already_familiar',
     'mark_skipped_by_student',
     'add_milestone',
+    'reorder_milestone',
+    'update_description',
   ] as const;
 
   const roadmapUpdates: AdaptiveMilestoneUpdate[] =
@@ -553,6 +557,8 @@ export async function generateLearningRoadmapWithAI(params: {
   language: string;
   documentSummaries: Array<{ documentName: string; section: string; headings: string[]; excerpt: string }>;
   existingCompletedTitles?: string[];
+  demonstratedMasterySummary?: string;
+  learningProfileSummary?: string;
 }): Promise<GeneratedRoadmapSpec> {
   const hasDocs = params.documentSummaries.length > 0;
   const docNames = params.documentSummaries.map((d) => d.documentName);
@@ -609,6 +615,12 @@ RULES:
       `Learning objective: ${params.objective} (kind: ${params.objectiveKind})`,
       params.existingCompletedTitles?.length
         ? `Already verified completed topics (preserve relevance, do not force re-learning): ${params.existingCompletedTitles.join(', ')}`
+        : '',
+      params.demonstratedMasterySummary
+        ? `Demonstrated concept mastery evidence:\n${params.demonstratedMasterySummary}`
+        : '',
+      params.learningProfileSummary
+        ? `Student learning profile:\n${params.learningProfileSummary}`
         : '',
       `Uploaded course material:\n${docsBlock}`,
     ]

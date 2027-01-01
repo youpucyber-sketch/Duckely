@@ -102,6 +102,9 @@ export interface DocumentAiClassification {
   };
   diagnostics?: {
     envelopeKey: 'answers' | 'results' | 'none';
+    requestId?: string | null;
+    topLevelKeys?: string[];
+    answerTypes?: Record<string, string>;
     unexpectedFields: string[];
   };
 }
@@ -272,6 +275,7 @@ export const learningRoadmaps = pgTable('learning_roadmaps', {
   sourceLimitationNote: text('source_limitation_note').notNull().default(''),
   nextRecommendedAction: text('next_recommended_action').notNull().default(''),
   currentMilestoneId: integer('current_milestone_id'),
+  version: integer('version').notNull().default(1),
   idempotencyKey: text('idempotency_key'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
@@ -294,6 +298,9 @@ export const roadmapMilestones = pgTable('roadmap_milestones', {
     .notNull()
     .default([]),
   status: text('status').notNull().default('upcoming'), // upcoming | in_progress | completed | needs_review | skipped_by_student | already_familiar
+  stableKey: text('stable_key').notNull().default(''),
+  evidenceCount: integer('evidence_count').notNull().default(0),
+  correctCount: integer('correct_count').notNull().default(0),
   masteryEvidenceNote: text('mastery_evidence_note').notNull().default(''),
   isSelfReportedFamiliar: boolean('is_self_reported_familiar').notNull().default(false),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),

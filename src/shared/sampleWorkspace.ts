@@ -134,6 +134,9 @@ export interface RoadmapMilestoneRecord {
   prerequisites: string[];
   documentRefs: MilestoneDocumentRef[];
   status: RoadmapMilestoneStatus;
+  stableKey?: string;
+  evidenceCount?: number;
+  correctCount?: number;
   masteryEvidenceNote: string;
   isSelfReportedFamiliar: boolean;
   updatedAt: string;
@@ -151,6 +154,7 @@ export interface RoadmapRecord {
   sourceLimitationNote: string;
   nextRecommendedAction: string;
   currentMilestoneId: number | null;
+  version?: number;
   createdAt: string;
   updatedAt: string;
   milestones: RoadmapMilestoneRecord[];

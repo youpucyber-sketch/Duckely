@@ -2,7 +2,7 @@ import type { DocumentAiClassification } from '../db/schema.ts';
 
 export type DocumentReviewState = 'pending_review' | 'accepted' | 'moved';
 
-export const CLIENT_CLASSIFICATION_POLICY_VERSION = 'v2-independent-dimensions';
+export const CLIENT_CLASSIFICATION_POLICY_VERSION = 'v3-noul-choice-thresholds';
 
 /**
  * Browser-safe single source of truth separating AI classification from student verification.
@@ -24,14 +24,20 @@ export function shouldShowDocumentWarning(doc: {
 
 /**
  * Returns true if the document's cached classification was produced by an older
- * policy version or dropped the Jev `answers` envelope.
+ * policy version or dropped both relevance boolean and probability from Jev.
  */
 export function isClientClassificationOutdated(
   ai: DocumentAiClassification | null | undefined,
 ): boolean {
   if (!ai) return true;
   if (ai.policyVersion !== CLIENT_CLASSIFICATION_POLICY_VERSION) return true;
-  if (ai.source === 'jev' && ai.moduleRelevance === null) return true;
+  if (
+    ai.source === 'jev' &&
+    ai.moduleRelevance === null &&
+    ai.moduleRelevanceProbability === null
+  ) {
+    return true;
+  }
   return false;
 }
 
