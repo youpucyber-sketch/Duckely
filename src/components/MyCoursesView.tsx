@@ -15,13 +15,25 @@ import {
 import type { DocumentReviewState, DocumentSection } from '../db/schema.ts';
 import type { DocumentRecord, SubjectRecord } from '../shared/sampleWorkspace.ts';
 import { authFetch } from '../lib/firebase.ts';
-import { shouldShowDocumentWarning } from '../utils/documentReview.ts';
+import {
+  isClientClassificationOutdated,
+  shouldShowDocumentWarning,
+} from '../utils/documentReview.ts';
 import { PdfViewerModal } from './PdfViewerModal.tsx';
 
 interface MyCoursesViewProps {
   isDemoPreview: boolean;
+  isRefreshing?: boolean;
   subjects: SubjectRecord[];
   documents: DocumentRecord[];
+  selectedSubjectId: number | null;
+  selectedUnassigned: boolean;
+  selectedSection: DocumentSection;
+  onSelectModule: (
+    subjectId: number | null,
+    unassigned: boolean,
+    section: DocumentSection,
+  ) => void;
   onRefresh: () => Promise<void>;
   onOpenModuleInTutor: (subjectId: number) => void;
   onDemoAddSubject: (subject: SubjectRecord) => void;
@@ -33,16 +45,19 @@ const ACCENT_OPTIONS = ['#1E3A8A', '#0F766E', '#4338CA', '#B45309', '#334155', '
 
 export function MyCoursesView({
   isDemoPreview,
+  isRefreshing = false,
   subjects,
   documents,
+  selectedSubjectId,
+  selectedUnassigned,
+  selectedSection,
+  onSelectModule,
   onRefresh,
   onOpenModuleInTutor,
   onDemoAddSubject,
   onDemoUpdateDoc,
   onDemoDeleteDoc,
 }: MyCoursesViewProps) {
-  const [activeSubjectId, setActiveSubjectId] = useState<number | null>(subjects[0]?.id ?? null);
-  const [activeSection, setActiveSection] = useState<DocumentSection>('lessons');
   const [viewerDocId, setViewerDocId] = useState<number | null>(null);
 
   const [showNewModule, setShowNewModule] = useState(false);
@@ -53,8 +68,16 @@ export function MyCoursesView({
   const [editModName, setEditModName] = useState('');
 
   const [uploading, setUploading] = useState(false);
+  const [recheckingOutdated, setRecheckingOutdated] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const activeSubjectId = selectedUnassigned
+    ? null
+    : selectedSubjectId !== null && subjects.some((s) => s.id === selectedSubjectId)
+      ? selectedSubjectId
+      : subjects[0]?.id ?? null;
+  const activeSection = selectedSection;
 
   const activeSubject = subjects.find((s) => s.id === activeSubjectId) ?? null;
   const viewerDoc = documents.find((d) => d.id === viewerDocId) ?? null;
@@ -62,6 +85,10 @@ export function MyCoursesView({
   const moduleDocs = activeSubject
     ? documents.filter((d) => d.subjectId === activeSubject.id)
     : documents.filter((d) => d.subjectId === null);
+
+  const outdatedInModuleCount = !isDemoPreview
+    ? moduleDocs.filter((d) => d.status === 'ready' && isClientClassificationOutdated(d.aiClassification)).length
+    : 0;
 
   const lessonsCount = moduleDocs.filter((d) => (d.section || 'lessons') === 'lessons').length;
   const exercisesCount = moduleDocs.filter((d) => d.section === 'exercises').length;
@@ -84,7 +111,7 @@ export function MyCoursesView({
         createdAt: new Date().toISOString(),
       };
       onDemoAddSubject(created);
-      setActiveSubjectId(created.id);
+      onSelectModule(created.id, false, 'lessons');
       setModName('');
       setModCode('');
       setModDesc('');
@@ -108,8 +135,8 @@ export function MyCoursesView({
       setModCode('');
       setModDesc('');
       setShowNewModule(false);
+      onSelectModule(data.subject.id, false, 'lessons');
       await onRefresh();
-      setActiveSubjectId(data.subject.id);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not create module.');
     }
@@ -142,7 +169,10 @@ export function MyCoursesView({
     }
     try {
       await authFetch(`/api/subjects/${id}`, { method: 'DELETE' });
-      if (activeSubjectId === id) setActiveSubjectId(null);
+      if (activeSubjectId === id) {
+        const nextSubj = subjects.find((s) => s.id !== id);
+        onSelectModule(nextSubj?.id ?? null, !nextSubj, 'lessons');
+      }
       await onRefresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Delete failed.');
@@ -238,6 +268,32 @@ export function MyCoursesView({
     await onRefresh();
   };
 
+  const handleRecheckOutdated = async () => {
+    if (isDemoPreview || recheckingOutdated) return;
+    setRecheckingOutdated(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await authFetch('/api/documents/reclassify-outdated', {
+        method: 'POST',
+        body: JSON.stringify({
+          subjectId: activeSubject ? activeSubject.id : null,
+          limit: 10,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not re-check documents.');
+      setStatusMsg(
+        `Re-checked ${data.reclassifiedCount} document${data.reclassifiedCount === 1 ? '' : 's'} with the updated classifier.`,
+      );
+      await onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not re-check documents.');
+    } finally {
+      setRecheckingOutdated(false);
+    }
+  };
+
   const handleDeleteDoc = async (docId: number) => {
     if (isDemoPreview) {
       onDemoDeleteDoc(docId);
@@ -257,6 +313,11 @@ export function MyCoursesView({
           </h1>
           <p className="text-sm text-[#475569] dark:text-[#94A3B8] mt-1">
             Each module is organized into Lessons and Exercises. Open any file to read it right inside Duckely.
+            {isRefreshing && (
+              <span className="ml-2 inline-flex items-center gap-1 text-xs text-[#64748B]">
+                <Loader2 className="w-3 h-3 animate-spin" /> Syncing…
+              </span>
+            )}
           </p>
         </div>
         <button
@@ -356,8 +417,9 @@ export function MyCoursesView({
                     <button
                       type="button"
                       onClick={() => {
-                        setActiveSubjectId(subj.id);
-                        setActiveSection('lessons');
+                        if (activeSubjectId !== subj.id || selectedUnassigned) {
+                          onSelectModule(subj.id, false, 'lessons');
+                        }
                       }}
                       className="w-full p-4 text-left"
                     >
@@ -388,9 +450,9 @@ export function MyCoursesView({
           {documents.some((d) => d.subjectId === null) && (
             <button
               type="button"
-              onClick={() => setActiveSubjectId(null)}
+              onClick={() => onSelectModule(null, true, activeSection)}
               className={`w-full p-3.5 rounded-xl border text-left text-xs font-medium ${
-                activeSubjectId === null
+                selectedUnassigned || activeSubjectId === null
                   ? 'border-[#1E3A8A] bg-[#EFF6FF]/70 text-[#1E3A8A]'
                   : 'border-[#E4E7EC] dark:border-[#222E3F] bg-white dark:bg-[#131B26] text-[#64748B]'
               }`}
@@ -489,7 +551,7 @@ export function MyCoursesView({
                 type="button"
                 role="tab"
                 aria-selected={activeSection === 'lessons'}
-                onClick={() => setActiveSection('lessons')}
+                onClick={() => onSelectModule(activeSubjectId, selectedUnassigned, 'lessons')}
                 className={`pb-3 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${
                   activeSection === 'lessons'
                     ? 'border-[#1E3A8A] text-[#1E3A8A] dark:border-[#60A5FA] dark:text-[#60A5FA]'
@@ -502,7 +564,7 @@ export function MyCoursesView({
                 type="button"
                 role="tab"
                 aria-selected={activeSection === 'exercises'}
-                onClick={() => setActiveSection('exercises')}
+                onClick={() => onSelectModule(activeSubjectId, selectedUnassigned, 'exercises')}
                 className={`pb-3 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${
                   activeSection === 'exercises'
                     ? 'border-[#1E3A8A] text-[#1E3A8A] dark:border-[#60A5FA] dark:text-[#60A5FA]'
@@ -536,6 +598,21 @@ export function MyCoursesView({
           </div>
 
           {/* Feedback messages */}
+          {outdatedInModuleCount > 0 && (
+            <div className="mx-5 mt-4 p-3 rounded-lg bg-[#F8FAFC] dark:bg-[#0C1118] border border-[#E4E7EC] dark:border-[#222E3F] flex flex-wrap items-center justify-between gap-2 text-xs text-[#475569] dark:text-[#CBD5E1]">
+              <span>
+                {outdatedInModuleCount} {outdatedInModuleCount === 1 ? 'file uses' : 'files use'} an older placement check. You can re-check them without changing choices you already made.
+              </span>
+              <button
+                type="button"
+                disabled={recheckingOutdated}
+                onClick={() => void handleRecheckOutdated()}
+                className="px-2.5 py-1 rounded-md border border-[#CBD5E1] dark:border-[#334155] font-medium hover:bg-white dark:hover:bg-[#131B26] disabled:opacity-50 whitespace-nowrap"
+              >
+                {recheckingOutdated ? 'Re-checking…' : 'Re-check files'}
+              </button>
+            </div>
+          )}
           {statusMsg && (
             <div className="mx-5 mt-4 p-3 rounded-lg bg-[#ECFDF5] dark:bg-[#064E3B]/30 border border-[#A7F3D0] dark:border-[#047857] text-xs text-[#065F46] dark:text-[#6EE7B7]">
               {statusMsg}

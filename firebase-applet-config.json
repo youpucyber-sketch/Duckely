@@ -3,6 +3,7 @@
   "appId": "1:201809071062:web:8a9830f1b93f688c3b3277",
   "apiKey": "AIzaSyDzQ1n4gGM_LJc4cz-e4ad_Vz8B8MZceqQ",
   "authDomain": "lively-sentinel-13zd3.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-ef313274-c75a-4f9a-9578-e15620ccfe87",
   "storageBucket": "lively-sentinel-13zd3.firebasestorage.app",
   "messagingSenderId": "201809071062",
   "measurementId": "",

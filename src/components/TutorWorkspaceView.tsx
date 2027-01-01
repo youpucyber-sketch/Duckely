@@ -17,20 +17,34 @@ import {
   ArrowRight,
   Archive,
   X,
+  ChevronDown,
+  ChevronUp,
+  Target,
+  Circle,
+  SkipForward,
+  RotateCcw,
 } from 'lucide-react';
 import type { CitationRef } from '../db/schema.ts';
 import type {
   LearningProfileRecord,
+  RoadmapMilestoneRecord,
+  RoadmapRecord,
   SubjectRecord,
   TutorMessageRecord,
   TutorSessionRecord,
 } from '../shared/sampleWorkspace.ts';
-import { LEARNING_STAGES } from '../utils/mastery.ts';
 import {
   DECLARED_LEVEL_OPTIONS,
   formatSessionLabel,
   getDeclaredLevelLabel,
 } from '../utils/memoryLogic.ts';
+import {
+  MILESTONE_STATUS_META,
+  computeRoadmapProgress,
+  getSuggestedObjectivePrompts,
+  inferObjectiveKind,
+  type RoadmapMilestoneStatus,
+} from '../utils/roadmap.ts';
 import { authFetch } from '../lib/firebase.ts';
 
 interface TutorWorkspaceViewProps {
@@ -39,9 +53,21 @@ interface TutorWorkspaceViewProps {
   subjects: SubjectRecord[];
   sessions: TutorSessionRecord[];
   learningProfiles?: LearningProfileRecord[];
+  roadmaps?: RoadmapRecord[];
   initialSubjectId: number | null;
   onRefresh: () => Promise<void>;
 }
+
+const METHOD_LABELS: Record<string, string> = {
+  diagnose: 'Diagnose',
+  explain: 'Explain',
+  demonstrate: 'Worked example',
+  question: 'Check understanding',
+  evaluate: 'Evaluate',
+  adapt: 'Adapt',
+  practice: 'Practice',
+  validate: 'Validate',
+};
 
 export function TutorWorkspaceView({
   isDemoPreview,
@@ -49,6 +75,7 @@ export function TutorWorkspaceView({
   subjects,
   sessions,
   learningProfiles = [],
+  roadmaps = [],
   initialSubjectId,
   onRefresh,
 }: TutorWorkspaceViewProps) {
@@ -80,8 +107,14 @@ export function TutorWorkspaceView({
 
   const [activeSessionId, setActiveSessionId] = useState<number | null>(null);
   const [activeSession, setActiveSession] = useState<TutorSessionRecord | null>(null);
-  const [activeProfile, setActiveProfile] = useState<LearningProfileRecord | null>(null);
-  const [inspectorTab, setInspectorTab] = useState<'sources' | 'memory'>('sources');
+  const [, setActiveProfile] = useState<LearningProfileRecord | null>(null);
+  const [activeRoadmap, setActiveRoadmap] = useState<RoadmapRecord | null>(null);
+  const [inspectorTab, setInspectorTab] = useState<'roadmap' | 'sources'>('roadmap');
+  const [expandedMilestoneId, setExpandedMilestoneId] = useState<number | null>(null);
+  const [editingGoal, setEditingGoal] = useState(false);
+  const [goalDraft, setGoalDraft] = useState('');
+  const [savingGoal, setSavingGoal] = useState(false);
+  const [updatingMilestoneId, setUpdatingMilestoneId] = useState<number | null>(null);
   const [messages, setMessages] = useState<TutorMessageRecord[]>([]);
   const [loadingSession, setLoadingSession] = useState(false);
   const [creatingSession, setCreatingSession] = useState(false);
@@ -105,6 +138,7 @@ export function TutorWorkspaceView({
   const audioChunksRef = useRef<Blob[]>([]);
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const justCreatedSessionIdRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (initialSubjectId !== null) {
@@ -125,11 +159,16 @@ export function TutorWorkspaceView({
     }
   }, [selectedSubjectId, moduleSessions, activeModuleSession, activeSessionId]);
 
-  // Load selected session messages & profile
+  // Load selected session messages & roadmap (without wiping freshly created opening message!)
   useEffect(() => {
+    const subjectRoadmap = selectedSubjectId
+      ? roadmaps.find((r) => r.subjectId === selectedSubjectId) ?? null
+      : null;
+
     if (!activeSessionId) {
       setActiveSession(null);
       setMessages([]);
+      setActiveRoadmap(subjectRoadmap);
       setActiveProfile(
         selectedSubjectId
           ? learningProfiles.find((p) => p.subjectId === selectedSubjectId) ?? null
@@ -142,6 +181,11 @@ export function TutorWorkspaceView({
       const found = sessions.find((s) => s.id === activeSessionId) ?? null;
       setActiveSession(found);
       setMessages(found?.messages ?? []);
+      setActiveRoadmap(
+        found?.roadmapId
+          ? roadmaps.find((r) => r.id === found.roadmapId) ?? subjectRoadmap
+          : subjectRoadmap,
+      );
       setActiveProfile(
         found?.subjectId
           ? learningProfiles.find((p) => p.subjectId === found.subjectId) ?? null
@@ -151,6 +195,12 @@ export function TutorWorkspaceView({
         [...(found?.messages ?? [])].reverse().find((m) => m.citations.length > 0)?.citations[0] ??
         null;
       setSelectedCitation(lastCited);
+      return;
+    }
+
+    // If this session was just created locally with its real persisted opening message, skip duplicate refetch flicker
+    if (justCreatedSessionIdRef.current === activeSessionId) {
+      justCreatedSessionIdRef.current = null;
       return;
     }
 
@@ -164,6 +214,7 @@ export function TutorWorkspaceView({
           setActiveSession(data.session);
           setMessages(data.session.messages || []);
           setActiveProfile(data.learningProfile ?? null);
+          setActiveRoadmap(data.roadmap ?? subjectRoadmap);
           const msgs: TutorMessageRecord[] = data.session.messages || [];
           const lastCited =
             [...msgs].reverse().find((m) => m.citations.length > 0)?.citations[0] ?? null;
@@ -180,7 +231,7 @@ export function TutorWorkspaceView({
     return () => {
       cancelled = true;
     };
-  }, [activeSessionId, isDemoPreview, sessions, learningProfiles, selectedSubjectId]);
+  }, [activeSessionId, isDemoPreview, selectedSubjectId]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -212,7 +263,7 @@ export function TutorWorkspaceView({
   };
 
   const handleNewSession = async () => {
-    if (!selectedSubject) return;
+    if (!selectedSubject || creatingSession) return;
     setErrorMsg(null);
     if (isDemoPreview) {
       setErrorMsg('Sign in with Google to start live AI tutoring sessions grounded in your courses.');
@@ -220,21 +271,120 @@ export function TutorWorkspaceView({
     }
     setCreatingSession(true);
     try {
+      const initIdempotencyKey = `sess-${selectedSubject.id}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const res = await authFetch('/api/tutor/sessions', {
         method: 'POST',
         body: JSON.stringify({
           subjectId: selectedSubject.id,
+          initIdempotencyKey,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Could not start a new session.');
       setRolloverNotice(null);
-      await onRefresh();
+      justCreatedSessionIdRef.current = data.session.id;
+      setActiveSession(data.session);
+      setMessages(data.session.messages || []);
+      if (data.roadmap) setActiveRoadmap(data.roadmap);
+      setInspectorTab('roadmap');
       setActiveSessionId(data.session.id);
+      void onRefresh();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not start a new session.');
     } finally {
       setCreatingSession(false);
+    }
+  };
+
+  const handleSaveLearningGoal = async (objectiveText: string) => {
+    const clean = objectiveText.trim();
+    if (!clean || !selectedSubject) return;
+    setErrorMsg(null);
+    if (isDemoPreview) {
+      setErrorMsg('Sample preview is read-only for generating new roadmaps. Sign in to customize your goal.');
+      return;
+    }
+    setSavingGoal(true);
+    try {
+      const res = await authFetch(`/api/subjects/${selectedSubject.id}/roadmap`, {
+        method: 'POST',
+        body: JSON.stringify({
+          objective: clean,
+          objectiveKind: inferObjectiveKind(clean),
+          language: activeSession?.language === 'fr' ? 'fr' : 'en',
+          sessionId: activeSession?.id ?? null,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not update your learning goal.');
+      setActiveRoadmap(data.roadmap);
+      if (activeSession) {
+        setActiveSession({
+          ...activeSession,
+          roadmapId: data.roadmap.id,
+          learningObjective: data.roadmap.objective,
+          objectiveStatus: 'confirmed',
+        });
+      }
+      setEditingGoal(false);
+      setGoalDraft('');
+      setInspectorTab('roadmap');
+      void onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not update your learning goal.');
+    } finally {
+      setSavingGoal(false);
+    }
+  };
+
+  const handleUpdateMilestoneStatus = async (
+    milestoneId: number,
+    status: 'in_progress' | 'already_familiar' | 'skipped_by_student' | 'needs_review' | 'upcoming',
+  ) => {
+    if (!activeRoadmap) return;
+    setErrorMsg(null);
+
+    if (isDemoPreview) {
+      const nextMilestones: RoadmapMilestoneRecord[] = activeRoadmap.milestones.map((m) =>
+        m.id === milestoneId
+          ? {
+              ...m,
+              status,
+              isSelfReportedFamiliar: status === 'already_familiar' || status === 'skipped_by_student',
+              masteryEvidenceNote:
+                status === 'already_familiar'
+                  ? 'You marked this as familiar (not yet tested)'
+                  : status === 'skipped_by_student'
+                    ? 'Skipped for now'
+                    : status === 'needs_review'
+                      ? 'Marked for review'
+                      : m.masteryEvidenceNote,
+            }
+          : m,
+      );
+      setActiveRoadmap({
+        ...activeRoadmap,
+        currentMilestoneId: status === 'in_progress' ? milestoneId : activeRoadmap.currentMilestoneId,
+        milestones: nextMilestones,
+        progress: computeRoadmapProgress(nextMilestones),
+      });
+      return;
+    }
+
+    setUpdatingMilestoneId(milestoneId);
+    try {
+      const res = await authFetch(`/api/roadmaps/${activeRoadmap.id}/milestones/${milestoneId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not update milestone.');
+      setActiveRoadmap(data.roadmap);
+      void onRefresh();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not update milestone.');
+    } finally {
+      setUpdatingMilestoneId(null);
     }
   };
 
@@ -299,25 +449,31 @@ export function TutorWorkspaceView({
         setSelectedCitation(data.tutorMessage.citations[0]);
       }
       if (data.learningProfile) setActiveProfile(data.learningProfile);
+      if (data.roadmap) setActiveRoadmap(data.roadmap);
       setInput('');
 
       if (data.rolledOver && data.nextSession) {
         setRolloverNotice({
           title: 'Session summarized',
           message:
-            data.rolloverNotice ||
+            (typeof data.rolloverNotice === 'string'
+              ? data.rolloverNotice
+              : data.rolloverNotice?.message) ||
             'Your previous conversation has been saved. Your tutor has retained your learning progress and started a new session.',
           archivedSessionId: data.archivedSession?.id ?? activeSession.id,
         });
-        await onRefresh();
+        justCreatedSessionIdRef.current = data.nextSession.id;
+        setActiveSession(data.nextSession);
+        setMessages([]);
         setActiveSessionId(data.nextSession.id);
+        void onRefresh();
       } else {
         setMessages((prev) => [...prev, data.studentMessage, data.tutorMessage]);
         setActiveSession(data.session);
         if (data.rolloverError) {
           setErrorMsg(data.rolloverError);
         }
-        await onRefresh();
+        void onRefresh();
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Tutor response failed.');
@@ -559,13 +715,16 @@ export function TutorWorkspaceView({
 
   // STEP 3: Module-specific Tutor Workspace
   const isArchived = activeSession?.status === 'archived';
-  const currentStageIndex = LEARNING_STAGES.findIndex(
-    (s) => s.key === (activeSession?.learningStage || 'diagnose'),
-  );
+  const currentMethodLabel = METHOD_LABELS[activeSession?.learningStage || 'explain'] || 'Adaptive';
+  const currentMilestone =
+    activeRoadmap?.milestones.find((m) => m.id === activeRoadmap.currentMilestoneId) ??
+    activeRoadmap?.milestones.find((m) => m.status === 'in_progress') ??
+    null;
+  const objectiveSuggestions = getSuggestedObjectivePrompts(effectiveDeclaredLevel);
   const declaredLabel = getDeclaredLevelLabel(effectiveDeclaredLevel);
 
   return (
-    <div className="h-[calc(100vh-112px)] min-h-[600px] grid grid-cols-1 lg:grid-cols-[240px_minmax(0,1fr)_275px] gap-4">
+    <div className="lg:h-[calc(100vh-112px)] lg:min-h-[600px] grid grid-cols-1 lg:grid-cols-[235px_minmax(0,1fr)_310px] gap-4">
       {/* Left Pane: Module-only Sessions */}
       <aside className="flex flex-col rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] overflow-hidden">
         <div className="p-4 border-b border-[#E4E7EC] dark:border-[#222E3F] space-y-3">
@@ -660,7 +819,7 @@ export function TutorWorkspaceView({
       </aside>
 
       {/* Center Pane: Conversation */}
-      <section className="flex flex-col rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] overflow-hidden min-w-0">
+      <section className="flex flex-col min-h-[440px] lg:min-h-0 rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] overflow-hidden min-w-0">
         {/* Session Header */}
         <div className="px-5 py-3.5 border-b border-[#E4E7EC] dark:border-[#222E3F] space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -718,25 +877,19 @@ export function TutorWorkspaceView({
           </div>
 
           {activeSession?.mode === 'tutor' && !isArchived && (
-            <div className="flex flex-wrap items-center gap-1" aria-label="Learning loop progress">
-              {LEARNING_STAGES.map((stage, idx) => {
-                const isCurrent = idx === currentStageIndex;
-                const isDone = idx < currentStageIndex;
-                return (
-                  <span
-                    key={stage.key}
-                    className={`text-[11px] whitespace-nowrap shrink-0 px-1.5 py-0.5 rounded ${
-                      isCurrent
-                        ? 'font-semibold bg-[#1E3A8A] text-white dark:bg-[#2563EB]'
-                        : isDone
-                          ? 'text-[#047857] dark:text-[#34D399] font-medium'
-                          : 'text-[#64748B] dark:text-[#94A3B8]'
-                    }`}
-                  >
-                    {stage.shortLabel}
-                  </span>
-                );
-              })}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+              <span>
+                Adaptive Tutor · Method:{' '}
+                <strong className="font-semibold text-[#0F172A] dark:text-white">
+                  {currentMethodLabel}
+                </strong>
+                {currentMilestone ? ` · Focus: ${currentMilestone.title}` : ''}
+              </span>
+              {activeRoadmap && (
+                <span className="font-mono tabular-nums text-[#1E3A8A] dark:text-[#93C5FD]">
+                  {activeRoadmap.progress.completedVerified}/{activeRoadmap.progress.total} verified
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -817,11 +970,12 @@ export function TutorWorkspaceView({
             </div>
           ) : messages.length === 0 ? (
             <div className="flex flex-col items-center justify-center h-full text-center px-6 space-y-2">
-              <p className="font-serif text-lg font-medium text-[#0F172A] dark:text-white">
-                {activeSession.title || formatSessionLabel(activeSession.sessionNumber)}
+              <Loader2 className="w-5 h-5 animate-spin text-[#64748B]" />
+              <p className="font-serif text-base font-medium text-[#0F172A] dark:text-white">
+                Preparing your tutor session…
               </p>
-              <p className="text-sm text-[#64748B] dark:text-[#94A3B8] max-w-sm">
-                Ask anything about {selectedSubject.name}, paste an exercise you are stuck on, or ask where to begin.
+              <p className="text-xs text-[#64748B] dark:text-[#94A3B8] max-w-sm">
+                Ask anything about {selectedSubject.name}, paste an exercise you are stuck on, or describe your goal below.
               </p>
             </div>
           ) : (
@@ -838,13 +992,19 @@ export function TutorWorkspaceView({
                   <div className="p-4 rounded-xl bg-[#F8F9FB] dark:bg-[#0C1118] border border-[#E4E7EC] dark:border-[#222E3F] space-y-3">
                     <div className="flex items-center justify-between gap-2 text-[11px] text-[#64748B] dark:text-[#94A3B8]">
                       <span>
-                        Stage: <strong className="text-[#0F172A] dark:text-white">{msg.stage}</strong>
+                        {activeSession?.mode === 'rag_chat' ? (
+                          <strong className="text-[#0F172A] dark:text-white">Course Q&amp;A</strong>
+                        ) : (
+                          <strong className="text-[#0F172A] dark:text-white">
+                            {METHOD_LABELS[msg.stage] || 'Tutor'}
+                          </strong>
+                        )}
                         {' · '}
                         {msg.knowledgeOrigin === 'documents'
                           ? 'Grounded in your courses'
                           : msg.knowledgeOrigin === 'mixed'
-                            ? 'Courses + supplementary general knowledge'
-                            : 'General knowledge (limited course match)'}
+                            ? 'Courses + general knowledge'
+                            : 'General knowledge'}
                       </span>
                       <button
                         type="button"
@@ -890,7 +1050,10 @@ export function TutorWorkspaceView({
                           <button
                             key={`${msg.id}-cite-${idx}`}
                             type="button"
-                            onClick={() => setSelectedCitation(cite)}
+                            onClick={() => {
+                              setSelectedCitation(cite);
+                              setInspectorTab('sources');
+                            }}
                             className={`text-xs font-mono px-2 py-1 rounded border transition-colors ${
                               selectedCitation?.chunkId === cite.chunkId
                                 ? 'border-[#1E3A8A] bg-[#EFF6FF] text-[#1E3A8A] dark:border-[#60A5FA] dark:bg-[#1E3A8A]/25 dark:text-[#93C5FD]'
@@ -925,10 +1088,34 @@ export function TutorWorkspaceView({
               </div>
             ))
           )}
+          {/* Suggested objective quick-replies when a new tutor session asks for the student's goal */}
+          {activeSession?.mode === 'tutor' &&
+            !isArchived &&
+            activeSession.objectiveStatus === 'pending' &&
+            messages.length > 0 &&
+            !sending && (
+              <div className="pt-1 space-y-2">
+                <p className="text-[11px] font-medium text-[#64748B] dark:text-[#94A3B8]">
+                  Quick ways to set your goal:
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {objectiveSuggestions.map((item) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      onClick={() => void sendMessage(item.prompt, false)}
+                      className="px-3 py-1.5 rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131B26] text-xs font-medium text-[#0F172A] dark:text-[#E2E8F0] hover:border-[#1E3A8A] dark:hover:border-[#60A5FA] transition-colors"
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           {sending && (
             <div className="flex items-center gap-2 text-xs text-[#64748B]">
               <Loader2 className="w-4 h-4 animate-spin" />
-              Retrieving course passages and preparing next tutoring step…
+              Preparing next step from your course materials…
             </div>
           )}
           <div ref={messagesEndRef} />
@@ -962,7 +1149,7 @@ export function TutorWorkspaceView({
                     ? 'Type your answer, reasoning, or question…'
                     : 'Start a session to begin…'
               }
-              className="flex-1 px-3.5 py-2.5 text-sm rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131B26] text-[#0F172A] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#1E3A8A] disabled:opacity-60"
+              className="min-w-0 flex-1 px-3.5 py-2.5 text-sm rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#131B26] text-[#0F172A] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#1E3A8A] disabled:opacity-60"
             />
             <button
               type="button"
@@ -1010,30 +1197,30 @@ export function TutorWorkspaceView({
         </form>
       </section>
 
-      {/* Right Pane: Sources & Memory Inspector */}
+      {/* Right Pane: Learning Roadmap & Sources Inspector */}
       <aside className="flex flex-col rounded-xl bg-white dark:bg-[#131B26] border border-[#E4E7EC] dark:border-[#222E3F] overflow-hidden min-w-0">
         <div className="px-4 pt-3 border-b border-[#E4E7EC] dark:border-[#222E3F] flex items-center gap-5">
           <button
             type="button"
+            onClick={() => setInspectorTab('roadmap')}
+            className={`pb-2.5 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap ${
+              inspectorTab === 'roadmap'
+                ? 'border-[#1E3A8A] text-[#1E3A8A] dark:border-[#60A5FA] dark:text-[#60A5FA]'
+                : 'border-transparent text-[#64748B] hover:text-[#0F172A] dark:hover:text-white'
+            }`}
+          >
+            Learning Roadmap
+          </button>
+          <button
+            type="button"
             onClick={() => setInspectorTab('sources')}
-            className={`pb-2.5 text-xs font-semibold border-b-2 transition-colors ${
+            className={`pb-2.5 text-xs font-semibold border-b-2 transition-colors whitespace-nowrap ${
               inspectorTab === 'sources'
                 ? 'border-[#1E3A8A] text-[#1E3A8A] dark:border-[#60A5FA] dark:text-[#60A5FA]'
                 : 'border-transparent text-[#64748B] hover:text-[#0F172A] dark:hover:text-white'
             }`}
           >
             Sources
-          </button>
-          <button
-            type="button"
-            onClick={() => setInspectorTab('memory')}
-            className={`pb-2.5 text-xs font-semibold border-b-2 transition-colors ${
-              inspectorTab === 'memory'
-                ? 'border-[#1E3A8A] text-[#1E3A8A] dark:border-[#60A5FA] dark:text-[#60A5FA]'
-                : 'border-transparent text-[#64748B] hover:text-[#0F172A] dark:hover:text-white'
-            }`}
-          >
-            Memory
           </button>
         </div>
 
@@ -1067,91 +1254,293 @@ export function TutorWorkspaceView({
               </p>
             )
           ) : (
-            <div className="space-y-5 text-xs">
-              {/* Self-declared starting level (separate from AI mastery) */}
-              <div className="pb-4 border-b border-[#E4E7EC] dark:border-[#222E3F]">
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <h3 className="font-semibold text-[#0F172A] dark:text-white">
-                    Declared level
-                  </h3>
-                  <button
-                    type="button"
-                    onClick={() => setEditingLevel(true)}
-                    className="text-[11px] font-medium text-[#1E3A8A] dark:text-[#60A5FA] hover:underline"
-                  >
-                    Change
-                  </button>
-                </div>
-                <p className="text-[#475569] dark:text-[#CBD5E1]">
-                  Level {effectiveDeclaredLevel}/5 · {declaredLabel}
-                </p>
-                <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8] mt-1">
-                  Your self-reported starting point. Never overwritten by AI evaluations.
-                </p>
+            <div className="space-y-4 text-xs">
+              {/* Declared starting level (compact, user-controlled) */}
+              <div className="flex items-center justify-between gap-2 pb-3 border-b border-[#E4E7EC] dark:border-[#222E3F]">
+                <span className="text-[#475569] dark:text-[#CBD5E1]">
+                  Level <strong className="text-[#0F172A] dark:text-white">{effectiveDeclaredLevel}/5</strong>
+                  {declaredLabel ? ` · ${declaredLabel}` : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setEditingLevel(true)}
+                  className="text-[11px] font-medium text-[#1E3A8A] dark:text-[#60A5FA] hover:underline shrink-0"
+                >
+                  Change
+                </button>
               </div>
 
-              <div>
-                <h3 className="font-semibold text-[#0F172A] dark:text-white mb-2">
-                  Session summary (Layer 2)
-                </h3>
-                {activeSession?.sessionMemory ? (
-                  <div className="space-y-3 text-[#475569] dark:text-[#CBD5E1]">
-                    {activeSession.sessionMemory.explainedConcepts &&
-                      activeSession.sessionMemory.explainedConcepts.length > 0 && (
-                        <div>
-                          <p className="font-medium text-[#0F172A] dark:text-white">Explained</p>
-                          <p className="mt-0.5">{activeSession.sessionMemory.explainedConcepts.join(', ')}</p>
-                        </div>
+              {activeRoadmap ? (
+                <>
+                  {/* Objective Header + Change Goal */}
+                  <div className="space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[11px] font-medium text-[#64748B] dark:text-[#94A3B8] flex items-center gap-1">
+                          <Target className="w-3 h-3" />
+                          Your goal
+                        </p>
+                        <p className="font-semibold text-[#0F172A] dark:text-white mt-0.5 leading-snug">
+                          {activeRoadmap.objective}
+                        </p>
+                      </div>
+                      {!isArchived && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingGoal((prev) => !prev);
+                            setGoalDraft(activeRoadmap.objective);
+                          }}
+                          className="text-[11px] font-medium text-[#1E3A8A] dark:text-[#60A5FA] hover:underline shrink-0"
+                        >
+                          {editingGoal ? 'Cancel' : 'Change'}
+                        </button>
                       )}
-                    <div>
-                      <p className="font-medium text-[#0F172A] dark:text-white">Demonstrated understood</p>
-                      <p className="mt-0.5">{activeSession.sessionMemory.understoodConcepts.join(', ') || 'None confirmed yet'}</p>
                     </div>
-                    <div>
-                      <p className="font-medium text-[#0F172A] dark:text-white">Needs attention</p>
-                      <p className="mt-0.5">{activeSession.sessionMemory.difficulties.join(', ') || 'None noted yet'}</p>
-                    </div>
-                    {activeSession.sessionMemory.nextAction && (
-                      <div>
-                        <p className="font-medium text-[#0F172A] dark:text-white">Next step</p>
-                        <p className="mt-0.5">{activeSession.sessionMemory.nextAction}</p>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <p className="text-[#64748B] dark:text-[#94A3B8]">
-                    Automatically saved after 20 messages when a new session begins. Full chat history is always preserved.
-                  </p>
-                )}
-              </div>
 
-              <div className="pt-4 border-t border-[#E4E7EC] dark:border-[#222E3F]">
-                <h3 className="font-semibold text-[#0F172A] dark:text-white mb-2">
-                  Demonstrated mastery (Layer 3)
-                </h3>
-                {activeProfile ? (
-                  <div className="space-y-3 text-[#475569] dark:text-[#CBD5E1]">
-                    <div>
-                      <p className="font-medium text-[#0F172A] dark:text-white">Confirmed strengths</p>
-                      <p className="mt-0.5">{activeProfile.understoodTopics.join(', ') || 'None confirmed yet'}</p>
-                    </div>
-                    <div>
-                      <p className="font-medium text-[#0F172A] dark:text-white">Recurring difficulties</p>
-                      <p className="mt-0.5">{activeProfile.difficulties.join(', ') || 'None recorded'}</p>
-                    </div>
-                    {activeProfile.nextAction && (
-                      <div>
-                        <p className="font-medium text-[#0F172A] dark:text-white">Recommended focus</p>
-                        <p className="mt-0.5">{activeProfile.nextAction}</p>
-                      </div>
+                    {editingGoal && (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleSaveLearningGoal(goalDraft);
+                        }}
+                        className="space-y-2 pt-1"
+                      >
+                        <input
+                          value={goalDraft}
+                          onChange={(e) => setGoalDraft(e.target.value)}
+                          placeholder="e.g., Prepare for next week's exam"
+                          className="w-full px-2.5 py-1.5 text-xs rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white"
+                        />
+                        <button
+                          type="submit"
+                          disabled={savingGoal || !goalDraft.trim()}
+                          className="w-full px-3 py-1.5 text-xs font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] disabled:opacity-50"
+                        >
+                          {savingGoal ? 'Updating roadmap…' : 'Update roadmap'}
+                        </button>
+                      </form>
                     )}
+
+                    {/* Honest progress bar (verified separate from familiar/skipped) */}
+                    <div className="pt-1 space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] text-[#475569] dark:text-[#CBD5E1]">
+                        <span>
+                          <strong className="font-mono tabular-nums text-[#047857] dark:text-[#34D399]">
+                            {activeRoadmap.progress.completedVerified}/{activeRoadmap.progress.total}
+                          </strong>{' '}
+                          verified complete
+                        </span>
+                        <span className="font-mono tabular-nums">
+                          {activeRoadmap.progress.verifiedPercent}%
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-[#E4E7EC] dark:bg-[#222E3F] overflow-hidden flex">
+                        <div
+                          className="h-full bg-[#047857] dark:bg-[#34D399] transition-all"
+                          style={{ width: `${activeRoadmap.progress.verifiedPercent}%` }}
+                        />
+                        {(activeRoadmap.progress.alreadyFamiliar > 0 || activeRoadmap.progress.skippedByStudent > 0) && (
+                          <div
+                            className="h-full bg-[#94A3B8] dark:bg-[#475569] transition-all"
+                            style={{
+                              width: `${Math.max(0, activeRoadmap.progress.coveredPercent - activeRoadmap.progress.verifiedPercent)}%`,
+                            }}
+                          />
+                        )}
+                      </div>
+                      {(activeRoadmap.progress.alreadyFamiliar > 0 ||
+                        activeRoadmap.progress.skippedByStudent > 0 ||
+                        activeRoadmap.progress.needsReview > 0) && (
+                        <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8]">
+                          {[
+                            activeRoadmap.progress.alreadyFamiliar > 0
+                              ? `${activeRoadmap.progress.alreadyFamiliar} familiar (untested)`
+                              : '',
+                            activeRoadmap.progress.skippedByStudent > 0
+                              ? `${activeRoadmap.progress.skippedByStudent} skipped`
+                              : '',
+                            activeRoadmap.progress.needsReview > 0
+                              ? `${activeRoadmap.progress.needsReview} to review`
+                              : '',
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </p>
+                      )}
+                    </div>
                   </div>
-                ) : (
-                  <p className="text-[#64748B] dark:text-[#94A3B8]">
-                    Built strictly from your actual answers and quizzes inside this module.
+
+                  {/* Next Recommended Action */}
+                  {activeRoadmap.nextRecommendedAction && (
+                    <div className="p-3 rounded-lg bg-[#EFF6FF] dark:bg-[#172554]/35 border border-[#BFDBFE] dark:border-[#1E3A8A]">
+                      <p className="text-[10px] font-semibold uppercase tracking-wide text-[#1E3A8A] dark:text-[#93C5FD]">
+                        Next step
+                      </p>
+                      <p className="mt-1 text-[#0F172A] dark:text-[#E2E8F0] leading-relaxed">
+                        {activeRoadmap.nextRecommendedAction}
+                      </p>
+                    </div>
+                  )}
+
+                  {activeRoadmap.sourceLimitationNote && (
+                    <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8] italic">
+                      {activeRoadmap.sourceLimitationNote}
+                    </p>
+                  )}
+
+                  {/* Milestones List */}
+                  <div className="space-y-2">
+                    {activeRoadmap.milestones.map((m) => {
+                      const expanded = expandedMilestoneId === m.id;
+                      const isCurrent = m.id === activeRoadmap.currentMilestoneId || m.status === 'in_progress';
+                      const meta = MILESTONE_STATUS_META[m.status as RoadmapMilestoneStatus] || MILESTONE_STATUS_META.upcoming;
+                      const busy = updatingMilestoneId === m.id;
+
+                      return (
+                        <div
+                          key={m.id}
+                          className={`rounded-lg border transition-colors ${
+                            isCurrent
+                              ? 'border-[#1E3A8A] dark:border-[#60A5FA] bg-[#F8FAFC] dark:bg-[#0C1118]'
+                              : 'border-[#E4E7EC] dark:border-[#222E3F] bg-white dark:bg-[#131B26]'
+                          }`}
+                        >
+                          <button
+                            type="button"
+                            onClick={() => setExpandedMilestoneId(expanded ? null : m.id)}
+                            className="w-full p-2.5 text-left flex items-start justify-between gap-2"
+                          >
+                            <div className="flex items-start gap-2 min-w-0">
+                              <span className="mt-0.5 shrink-0">
+                                {m.status === 'completed' ? (
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-[#047857] dark:text-[#34D399]" />
+                                ) : m.status === 'needs_review' ? (
+                                  <AlertCircle className="w-3.5 h-3.5 text-[#B45309] dark:text-[#FBBF24]" />
+                                ) : m.status === 'skipped_by_student' ? (
+                                  <SkipForward className="w-3.5 h-3.5 text-[#64748B]" />
+                                ) : (
+                                  <Circle
+                                    className={`w-3.5 h-3.5 ${
+                                      isCurrent ? 'text-[#1E3A8A] dark:text-[#60A5FA] fill-[#1E3A8A]/15' : 'text-[#94A3B8]'
+                                    }`}
+                                  />
+                                )}
+                              </span>
+                              <div className="min-w-0">
+                                <p className="font-medium text-[#0F172A] dark:text-white leading-snug">
+                                  {m.title}
+                                </p>
+                                <p className="text-[11px] text-[#64748B] dark:text-[#94A3B8] mt-0.5">
+                                  {meta.label}
+                                </p>
+                              </div>
+                            </div>
+                            {expanded ? (
+                              <ChevronUp className="w-3.5 h-3.5 text-[#94A3B8] shrink-0 mt-0.5" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5 text-[#94A3B8] shrink-0 mt-0.5" />
+                            )}
+                          </button>
+
+                          {expanded && (
+                            <div className="px-3 pb-3 pt-1 border-t border-[#E4E7EC] dark:border-[#222E3F] space-y-2.5 text-[11px]">
+                              <p className="text-[#475569] dark:text-[#CBD5E1] leading-relaxed">
+                                {m.description}
+                              </p>
+                              {m.masteryEvidenceNote && (
+                                <p className="text-[#64748B] dark:text-[#94A3B8]">
+                                  {m.masteryEvidenceNote}
+                                </p>
+                              )}
+                              {m.documentRefs.length > 0 && (
+                                <p className="text-[#64748B] dark:text-[#94A3B8]">
+                                  Sources: {m.documentRefs.map((d) => d.documentName).join(', ')}
+                                </p>
+                              )}
+                              {!isArchived && (
+                                <div className="flex flex-wrap gap-1.5 pt-1">
+                                  {m.status !== 'in_progress' && (
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => void handleUpdateMilestoneStatus(m.id, 'in_progress')}
+                                      className="px-2 py-1 rounded border border-[#CBD5E1] dark:border-[#334155] font-medium text-[#0F172A] dark:text-white hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B]"
+                                    >
+                                      Focus here
+                                    </button>
+                                  )}
+                                  {m.status !== 'completed' && m.status !== 'already_familiar' && (
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => void handleUpdateMilestoneStatus(m.id, 'already_familiar')}
+                                      className="px-2 py-1 rounded border border-[#CBD5E1] dark:border-[#334155] text-[#475569] dark:text-[#CBD5E1] hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B]"
+                                    >
+                                      I already know this
+                                    </button>
+                                  )}
+                                  {m.status !== 'completed' && m.status !== 'skipped_by_student' && (
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => void handleUpdateMilestoneStatus(m.id, 'skipped_by_student')}
+                                      className="px-2 py-1 rounded border border-[#CBD5E1] dark:border-[#334155] text-[#64748B] hover:bg-[#F1F5F9] dark:hover:bg-[#1E293B]"
+                                    >
+                                      Skip
+                                    </button>
+                                  )}
+                                  {m.status !== 'needs_review' && (
+                                    <button
+                                      type="button"
+                                      disabled={busy}
+                                      onClick={() => void handleUpdateMilestoneStatus(m.id, 'needs_review')}
+                                      className="px-2 py-1 rounded border border-[#CBD5E1] dark:border-[#334155] text-[#B45309] dark:text-[#FBBF24] hover:bg-[#FFFBEB] dark:hover:bg-[#451A03]/30 inline-flex items-center gap-1"
+                                    >
+                                      <RotateCcw className="w-3 h-3" />
+                                      Review
+                                    </button>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </>
+              ) : (
+                <div className="space-y-3">
+                  <p className="font-medium text-[#0F172A] dark:text-white">
+                    No roadmap yet for {selectedSubject.name}
                   </p>
-                )}
-              </div>
+                  <p className="text-[#64748B] dark:text-[#94A3B8] leading-relaxed">
+                    Tell your tutor what you want to achieve in the chat, or set a goal here to build a personalized learning plan from your course files.
+                  </p>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleSaveLearningGoal(goalDraft);
+                    }}
+                    className="space-y-2"
+                  >
+                    <input
+                      value={goalDraft}
+                      onChange={(e) => setGoalDraft(e.target.value)}
+                      placeholder="e.g., Review Chapter 2 and practice exercises"
+                      className="w-full px-2.5 py-2 text-xs rounded-lg border border-[#CBD5E1] dark:border-[#334155] bg-white dark:bg-[#0C1118] text-[#0F172A] dark:text-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingGoal || !goalDraft.trim()}
+                      className="w-full px-3 py-2 text-xs font-medium rounded-lg bg-[#1E3A8A] text-white hover:bg-[#172E6E] disabled:opacity-50"
+                    >
+                      {savingGoal ? 'Building roadmap…' : 'Create roadmap'}
+                    </button>
+                  </form>
+                </div>
+              )}
             </div>
           )}
         </div>

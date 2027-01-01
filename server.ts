@@ -84,6 +84,17 @@ import {
   shouldRolloverSession,
   validatePublicMoodleUrl,
 } from './src/utils/memoryLogic.ts';
+import { isClassificationOutdated } from './src/utils/jevDecision.ts';
+import {
+  applyAdaptiveRoadmapUpdates,
+  ensureInitialTutorMessage,
+  formatRoadmapForTutorPrompt,
+  generateAndSaveRoadmap,
+  getActiveRoadmapForSubject,
+  getRoadmapById,
+  updateMilestoneByStudent,
+} from './src/server/roadmap.ts';
+import { inferObjectiveKind } from './src/utils/roadmap.ts';
 import { chunkDocumentText, hybridRetrieve } from './src/utils/rag.ts';
 import { reviewFlashcardSM2, type SM2Quality } from './src/utils/sm2.ts';
 
@@ -744,14 +755,23 @@ app.post('/api/documents/:id/reclassify', requireAuth, async (req: AuthRequest, 
       forceRefresh: true,
     });
 
-    const nextReviewState = jevResult.needsReview ? 'pending_review' : 'accepted';
+    // Preserve prior human review decisions unless the new classification explicitly flags a module mismatch
+    const hadHumanDecision = doc.reviewState === 'accepted' || doc.reviewState === 'moved';
+    const nextReviewState =
+      hadHumanDecision && jevResult.outcome !== 'possible_mismatch'
+        ? doc.reviewState
+        : jevResult.needsReview
+          ? 'pending_review'
+          : 'accepted';
+    const nextNeedsReview = nextReviewState === 'pending_review';
 
     const [updated] = await db
       .update(documents)
       .set({
         aiClassification: jevResult,
+        classificationConfidence: jevResult.moduleRelevanceProbability ?? doc.classificationConfidence,
         classificationCacheKey: jevResult.cacheKey,
-        classificationNeedsReview: jevResult.needsReview,
+        classificationNeedsReview: nextNeedsReview,
         reviewState: nextReviewState,
         updatedAt: new Date(),
       })
@@ -761,6 +781,88 @@ app.post('/api/documents/:id/reclassify', requireAuth, async (req: AuthRequest, 
     res.json({ document: updated });
   } catch (err) {
     handleError(res, err, 'Failed to re-check document');
+  }
+});
+
+// Controlled batch re-evaluation for outdated classifications (user-scoped, bounded, preserves human review decisions)
+app.post('/api/documents/reclassify-outdated', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = await ensureDbUser(req);
+    const parsed = z
+      .object({
+        limit: z.number().int().min(1).max(10).optional().default(10),
+        subjectId: z.number().int().nullable().optional(),
+      })
+      .parse(req.body ?? {});
+
+    const allDocs = await db
+      .select()
+      .from(documents)
+      .where(
+        parsed.subjectId
+          ? and(eq(documents.userId, userId), eq(documents.subjectId, parsed.subjectId))
+          : eq(documents.userId, userId),
+      );
+
+    const outdated = allDocs
+      .filter((d) => d.status === 'ready' && isClassificationOutdated(d.aiClassification))
+      .slice(0, parsed.limit);
+
+    const userSubjects = await db
+      .select({ id: subjects.id, name: subjects.name, code: subjects.code, description: subjects.description })
+      .from(subjects)
+      .where(eq(subjects.userId, userId));
+    const subjectMap = new Map(userSubjects.map((s) => [s.id, s]));
+
+    const updatedDocs: unknown[] = [];
+    for (const doc of outdated) {
+      const subj = doc.subjectId ? subjectMap.get(doc.subjectId) ?? null : null;
+      const jevResult = await classifyDocumentWithJev({
+        userId,
+        filename: doc.originalFilename,
+        displayTitle: doc.displayTitle || undefined,
+        textSample: doc.extractedText,
+        contentHash: doc.contentHash,
+        localDocType: doc.docType as never,
+        moduleId: subj?.id ?? null,
+        moduleName: subj?.name ?? null,
+        moduleCode: subj?.code,
+        moduleDescription: subj?.description,
+        currentSection: (doc.section === 'exercises' ? 'exercises' : 'lessons') as DocumentSection,
+        cachedClassification: doc.aiClassification,
+        forceRefresh: true,
+      });
+
+      const hadHumanDecision = doc.reviewState === 'accepted' || doc.reviewState === 'moved';
+      const nextReviewState =
+        hadHumanDecision && jevResult.outcome !== 'possible_mismatch'
+          ? doc.reviewState
+          : jevResult.needsReview
+            ? 'pending_review'
+            : 'accepted';
+
+      const [updated] = await db
+        .update(documents)
+        .set({
+          aiClassification: jevResult,
+          classificationConfidence: jevResult.moduleRelevanceProbability ?? doc.classificationConfidence,
+          classificationCacheKey: jevResult.cacheKey,
+          classificationNeedsReview: nextReviewState === 'pending_review',
+          reviewState: nextReviewState,
+          updatedAt: new Date(),
+        })
+        .where(and(eq(documents.id, doc.id), eq(documents.userId, userId)))
+        .returning();
+      if (updated) updatedDocs.push(updated);
+    }
+
+    res.json({
+      reclassifiedCount: updatedDocs.length,
+      remainingOutdated: Math.max(0, allDocs.filter((d) => d.status === 'ready' && isClassificationOutdated(d.aiClassification)).length - outdated.length),
+      documents: updatedDocs,
+    });
+  } catch (err) {
+    handleError(res, err, 'Failed to re-evaluate outdated documents');
   }
 });
 
@@ -807,6 +909,108 @@ app.post('/api/rag/search', requireAuth, async (req: AuthRequest, res: Response)
   }
 });
 
+// Learning Roadmap endpoints (module-scoped, user-isolated)
+app.get('/api/subjects/:subjectId/roadmap', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = await ensureDbUser(req);
+    const subjectId = Number(req.params.subjectId);
+    if (!Number.isInteger(subjectId)) {
+      res.status(400).json({ error: 'Invalid module ID' });
+      return;
+    }
+    const roadmap = await getActiveRoadmapForSubject(userId, subjectId);
+    res.json({ roadmap });
+  } catch (err) {
+    handleError(res, err, 'Failed to load learning roadmap');
+  }
+});
+
+app.post('/api/subjects/:subjectId/roadmap', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = await ensureDbUser(req);
+    const subjectId = Number(req.params.subjectId);
+    if (!Number.isInteger(subjectId)) {
+      res.status(400).json({ error: 'Invalid module ID' });
+      return;
+    }
+    const parsed = z
+      .object({
+        objective: z.string().trim().min(2).max(240),
+        objectiveKind: z
+          .enum(['foundations', 'review', 'exercises', 'exam_prep', 'diagnose_gaps', 'advanced', 'custom'])
+          .optional(),
+        language: z.enum(['en', 'fr']).optional().default('en'),
+        sessionId: z.number().int().nullable().optional(),
+        idempotencyKey: z.string().trim().max(120).optional(),
+      })
+      .parse(req.body);
+
+    const roadmap = await generateAndSaveRoadmap({
+      userId,
+      subjectId,
+      objective: parsed.objective,
+      objectiveKind: parsed.objectiveKind ?? inferObjectiveKind(parsed.objective),
+      language: parsed.language,
+      idempotencyKey: parsed.idempotencyKey ?? null,
+      replaceExisting: true,
+    });
+
+    if (parsed.sessionId) {
+      await db
+        .update(tutorSessions)
+        .set({
+          roadmapId: roadmap.id,
+          learningObjective: roadmap.objective,
+          objectiveStatus: 'confirmed',
+          updatedAt: new Date(),
+        })
+        .where(and(eq(tutorSessions.id, parsed.sessionId), eq(tutorSessions.userId, userId)));
+    }
+
+    res.status(201).json({ roadmap });
+  } catch (err) {
+    handleError(res, err, 'Failed to create learning roadmap');
+  }
+});
+
+app.patch('/api/roadmaps/:id/milestones/:milestoneId', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const userId = await ensureDbUser(req);
+    const roadmapId = Number(req.params.id);
+    const milestoneId = Number(req.params.milestoneId);
+    if (!Number.isInteger(roadmapId) || !Number.isInteger(milestoneId)) {
+      res.status(400).json({ error: 'Invalid roadmap or milestone ID' });
+      return;
+    }
+    // Students cannot self-certify `completed` without verified evaluated evidence
+    const parsed = z
+      .object({
+        status: z.enum([
+          'in_progress',
+          'already_familiar',
+          'skipped_by_student',
+          'needs_review',
+          'upcoming',
+        ]),
+      })
+      .parse(req.body);
+
+    const roadmap = await updateMilestoneByStudent({
+      userId,
+      roadmapId,
+      milestoneId,
+      status: parsed.status,
+    });
+    if (!roadmap) {
+      res.status(404).json({ error: 'Roadmap milestone not found' });
+      return;
+    }
+    res.json({ roadmap });
+  } catch (err) {
+    handleError(res, err, 'Failed to update roadmap milestone');
+  }
+});
+
 // Tutor sessions (module-first with automatic readable numbering "Session 1", "Session 2", ...)
 app.post('/api/tutor/sessions', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
@@ -818,15 +1022,44 @@ app.post('/api/tutor/sessions', requireAuth, async (req: AuthRequest, res: Respo
         mode: z.enum(['tutor', 'rag_chat']).optional().default('tutor'),
         difficulty: z.enum(['beginner', 'intermediate', 'exam_ready']).optional(),
         language: z.enum(['en', 'fr']).optional().default('en'),
+        initIdempotencyKey: z.string().trim().max(120).optional(),
       })
       .parse(req.body);
 
+    // Prevent duplicate session creation on network retry or double-click
+    if (parsed.initIdempotencyKey) {
+      const [existingByKey] = await db
+        .select()
+        .from(tutorSessions)
+        .where(
+          and(
+            eq(tutorSessions.userId, userId),
+            eq(tutorSessions.initIdempotencyKey, parsed.initIdempotencyKey),
+          ),
+        )
+        .limit(1);
+      if (existingByKey) {
+        const hydrated = await getSessionWithMessages(userId, existingByKey.id);
+        const roadmap = existingByKey.roadmapId
+          ? await getRoadmapById(userId, existingByKey.roadmapId)
+          : await getActiveRoadmapForSubject(userId, existingByKey.subjectId);
+        res.json({ session: hydrated ?? { ...existingByKey, messages: [] }, roadmap });
+        return;
+      }
+    }
+
     let initialDifficulty: 'beginner' | 'intermediate' | 'exam_ready' = parsed.difficulty ?? 'beginner';
     let nextSessionNumber = 1;
+    let subjectName = 'General Studies';
+    let declaredLevel: number | null = null;
 
     if (parsed.subjectId) {
       const [subj] = await db
-        .select({ id: subjects.id, declaredLevel: subjects.declaredLevel })
+        .select({
+          id: subjects.id,
+          name: subjects.name,
+          declaredLevel: subjects.declaredLevel,
+        })
         .from(subjects)
         .where(and(eq(subjects.id, parsed.subjectId), eq(subjects.userId, userId)))
         .limit(1);
@@ -834,6 +1067,8 @@ app.post('/api/tutor/sessions', requireAuth, async (req: AuthRequest, res: Respo
         res.status(404).json({ error: 'Selected module not found.' });
         return;
       }
+      subjectName = subj.name;
+      declaredLevel = subj.declaredLevel ?? null;
       if (!parsed.difficulty && subj.declaredLevel) {
         initialDifficulty = declaredLevelToInitialDifficulty(subj.declaredLevel);
       }
@@ -860,10 +1095,43 @@ app.post('/api/tutor/sessions', requireAuth, async (req: AuthRequest, res: Respo
         learningStage: parsed.mode === 'tutor' ? 'diagnose' : 'explain',
         status: 'active',
         sessionNumber: nextSessionNumber,
+        objectiveStatus: parsed.mode === 'tutor' ? 'pending' : 'confirmed',
+        initIdempotencyKey: parsed.initIdempotencyKey ?? null,
       })
       .returning();
 
-    res.status(201).json({ session: { ...created, messages: [] } });
+    let firstMessage = null;
+    let roadmap = null;
+    let finalObjectiveStatus = created.objectiveStatus;
+    let finalLearningObjective = created.learningObjective;
+
+    if (parsed.mode === 'tutor' && parsed.subjectId) {
+      const openingResult = await ensureInitialTutorMessage({
+        userId,
+        sessionId: created.id,
+        subjectId: parsed.subjectId,
+        subjectName,
+        declaredLevel,
+        language: parsed.language,
+      });
+      firstMessage = openingResult.firstMessage;
+      roadmap = openingResult.roadmap;
+      finalObjectiveStatus = openingResult.objectiveStatus;
+      finalLearningObjective = openingResult.learningObjective;
+    } else if (parsed.subjectId) {
+      roadmap = await getActiveRoadmapForSubject(userId, parsed.subjectId);
+    }
+
+    res.status(201).json({
+      session: {
+        ...created,
+        roadmapId: roadmap?.id ?? created.roadmapId,
+        learningObjective: finalLearningObjective,
+        objectiveStatus: finalObjectiveStatus,
+        messages: firstMessage ? [firstMessage] : [],
+      },
+      roadmap,
+    });
   } catch (err) {
     handleError(res, err, 'Failed to create tutor session');
   }
@@ -877,13 +1145,44 @@ app.get('/api/tutor/sessions/:id', requireAuth, async (req: AuthRequest, res: Re
       res.status(400).json({ error: 'Invalid session ID' });
       return;
     }
-    const session = await getSessionWithMessages(userId, id);
+    let session = await getSessionWithMessages(userId, id);
     if (!session) {
       res.status(404).json({ error: 'Session not found' });
       return;
     }
+
+    // Backfill opening message cleanly for legacy empty active Guided Tutor sessions
+    let roadmap = session.roadmapId
+      ? await getRoadmapById(userId, session.roadmapId)
+      : await getActiveRoadmapForSubject(userId, session.subjectId);
+
+    if (
+      session.mode === 'tutor' &&
+      session.status === 'active' &&
+      session.subjectId &&
+      session.messages.length === 0
+    ) {
+      const [subj] = await db
+        .select({ name: subjects.name, declaredLevel: subjects.declaredLevel })
+        .from(subjects)
+        .where(and(eq(subjects.id, session.subjectId), eq(subjects.userId, userId)))
+        .limit(1);
+      if (subj) {
+        const openingResult = await ensureInitialTutorMessage({
+          userId,
+          sessionId: session.id,
+          subjectId: session.subjectId,
+          subjectName: subj.name,
+          declaredLevel: subj.declaredLevel ?? null,
+          language: session.language || 'en',
+        });
+        roadmap = openingResult.roadmap ?? roadmap;
+        session = (await getSessionWithMessages(userId, id)) ?? session;
+      }
+    }
+
     const learningProfile = await getStudentLearningProfile(userId, session.subjectId);
-    res.json({ session, learningProfile });
+    res.json({ session, learningProfile, roadmap });
   } catch (err) {
     handleError(res, err, 'Failed to load tutor session');
   }
@@ -985,13 +1284,21 @@ app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest
     const [qEmb] = await embedTexts([`${parsed.message} ${subjectName}`]);
     const retrieved = hybridRetrieve(parsed.message, qEmb ?? null, candidateChunks, 5);
 
-    // Load Layer 2 & Layer 3 memory context + student's self-declared level (separate from demonstrated mastery)
+    // Load Layer 2 & Layer 3 memory context + active Learning Roadmap (kept out of Course Q&A)
     const learningProfile = await getStudentLearningProfile(userId, sessionData.subjectId);
     const memoryContext = formatMemoryForTutorPrompt({
       sessionMemory: sessionData.sessionMemory ?? null,
       learningProfile,
       declaredLevel,
     });
+    let activeRoadmap =
+      sessionData.mode === 'tutor'
+        ? sessionData.roadmapId
+          ? await getRoadmapById(userId, sessionData.roadmapId)
+          : await getActiveRoadmapForSubject(userId, sessionData.subjectId)
+        : null;
+    const roadmapContext =
+      sessionData.mode === 'tutor' ? formatRoadmapForTutorPrompt(activeRoadmap) : '';
 
     let turn;
     try {
@@ -1011,6 +1318,9 @@ app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest
         retrievedChunks: retrieved,
         requestHint: parsed.requestHint,
         memoryContext,
+        roadmapContext,
+        learningObjective: sessionData.learningObjective || '',
+        objectiveStatus: sessionData.objectiveStatus === 'confirmed' ? 'confirmed' : 'pending',
         declaredLevel,
       });
     } catch (aiErr) {
@@ -1040,6 +1350,7 @@ app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest
       promptTokens: Math.ceil(
         (parsed.message.length +
           memoryContext.length +
+          roadmapContext.length +
           retrieved.reduce((s, c) => s + c.content.length, 0)) /
           4,
       ),
@@ -1066,12 +1377,55 @@ app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest
       });
     }
 
+    // Create or adapt Learning Roadmap ONLY for Guided Tutor mode (Course Q&A never mutates roadmap!)
+    let nextRoadmapId = sessionData.roadmapId ?? activeRoadmap?.id ?? null;
+    let nextLearningObjective = sessionData.learningObjective ?? '';
+    let nextObjectiveStatus: 'pending' | 'confirmed' =
+      sessionData.objectiveStatus === 'confirmed' ? 'confirmed' : 'pending';
+
+    if (sessionData.mode === 'tutor' && sessionData.subjectId) {
+      if (turn.objectiveUpdate?.shouldUpdate) {
+        try {
+          activeRoadmap = await generateAndSaveRoadmap({
+            userId,
+            subjectId: sessionData.subjectId,
+            objective: turn.objectiveUpdate.objective,
+            objectiveKind: turn.objectiveUpdate.objectiveKind,
+            language: parsed.language || sessionData.language || 'en',
+            replaceExisting: Boolean(turn.objectiveUpdate.isNewObjective || !activeRoadmap),
+          });
+          nextRoadmapId = activeRoadmap.id;
+          nextLearningObjective = activeRoadmap.objective;
+          nextObjectiveStatus = 'confirmed';
+        } catch (roadErr) {
+          console.warn('Roadmap creation/update skipped:', roadErr instanceof Error ? roadErr.message : roadErr);
+        }
+      } else if (activeRoadmap && (turn.roadmapUpdates.length > 0 || turn.nextRecommendedAction)) {
+        try {
+          activeRoadmap = await applyAdaptiveRoadmapUpdates({
+            userId,
+            roadmapId: activeRoadmap.id,
+            updates: turn.roadmapUpdates,
+            nextRecommendedAction: turn.nextRecommendedAction || null,
+            hasVerifiedCorrectEvidence: Boolean(turn.evaluation?.verdict === 'correct'),
+            hasIncorrectEvidence: Boolean(turn.evaluation?.verdict === 'incorrect'),
+          });
+          nextRoadmapId = activeRoadmap?.id ?? nextRoadmapId;
+        } catch (roadErr) {
+          console.warn('Adaptive roadmap update skipped:', roadErr instanceof Error ? roadErr.message : roadErr);
+        }
+      }
+    }
+
     const [updatedSession] = await db
       .update(tutorSessions)
       .set({
         learningStage: turn.nextStage,
         difficulty: turn.difficulty,
         conceptId: updatedConcept?.id ?? sessionData.conceptId,
+        roadmapId: nextRoadmapId,
+        learningObjective: nextLearningObjective,
+        objectiveStatus: nextObjectiveStatus,
         updatedAt: new Date(),
       })
       .where(and(eq(tutorSessions.id, sessionId), eq(tutorSessions.userId, userId)))
@@ -1116,6 +1470,7 @@ app.post('/api/tutor/sessions/:id/message', requireAuth, async (req: AuthRequest
         sessionMemory:
           rolloverResult?.summary ?? safeguardMemory ?? updatedSession.sessionMemory,
       },
+      roadmap: activeRoadmap,
       rolledOver: Boolean(rolloverResult?.rolledOver),
       archivedSession: rolloverResult?.archivedSession ?? null,
       nextSession: rolloverResult?.nextSession

@@ -16,7 +16,11 @@ import {
 import type { DocumentReviewState, DocumentSection } from '../db/schema.ts';
 import type { DocumentRecord, SubjectRecord } from '../shared/sampleWorkspace.ts';
 import { authFetch } from '../lib/firebase.ts';
-import { shouldShowDocumentWarning } from '../utils/documentReview.ts';
+import {
+  formatDocCategoryLabel,
+  isClientClassificationOutdated,
+  shouldShowDocumentWarning,
+} from '../utils/documentReview.ts';
 
 interface PdfViewerModalProps {
   doc: DocumentRecord;
@@ -177,6 +181,7 @@ export function PdfViewerModal({
 
   const classification = doc.aiClassification;
   const showWarning = shouldShowDocumentWarning(doc);
+  const isOutdated = !isDemoPreview && isClientClassificationOutdated(classification);
   const humanDecisionNote =
     !showWarning && classification && classification.outcome !== 'relevant'
       ? doc.reviewState === 'moved'
@@ -280,11 +285,16 @@ export function PdfViewerModal({
                 <p className="font-semibold">
                   Check: {OUTCOME_LABELS[classification.outcome] || classification.outcome}
                   {' · '}
-                  Category: {classification.docCategory}
-                  {classification.source === 'jev' ? ' (verified via Jev 1.16)' : ' (local check)'}
+                  Type: {formatDocCategoryLabel(classification.docCategory)}
+                  {classification.source === 'jev' ? ' (Jev 1.16)' : ' (local check)'}
                   {humanDecisionNote ? ` · ${humanDecisionNote}` : ''}
                 </p>
                 <p className="mt-0.5 opacity-90">{classification.explanation}</p>
+                {isOutdated && (
+                  <p className="mt-1 text-[11px] opacity-80">
+                    This file was checked with an earlier policy version. Click Re-check to refresh it.
+                  </p>
+                )}
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">

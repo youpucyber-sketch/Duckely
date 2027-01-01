@@ -18,6 +18,7 @@ import {
 } from '../db/schema.ts';
 import { computeMasteryState } from '../utils/mastery.ts';
 import type { RetrievableChunk } from '../utils/rag.ts';
+import { getAllActiveRoadmapsForUser } from './roadmap.ts';
 
 export async function getOrCreateUser(uid: string, email: string, displayName?: string) {
   try {
@@ -66,6 +67,7 @@ export async function getUserWorkspaceData(userId: number) {
     userNotes,
     userQuizzes,
     userLearningProfiles,
+    userRoadmaps,
     chunkCounts,
   ] = await Promise.all([
     getUserProfile(userId),
@@ -105,6 +107,7 @@ export async function getUserWorkspaceData(userId: number) {
     db.select().from(studyNotes).where(eq(studyNotes.userId, userId)).orderBy(desc(studyNotes.updatedAt)),
     db.select().from(quizzes).where(eq(quizzes.userId, userId)).orderBy(desc(quizzes.createdAt)),
     db.select().from(studentLearningProfiles).where(eq(studentLearningProfiles.userId, userId)).orderBy(desc(studentLearningProfiles.updatedAt)),
+    getAllActiveRoadmapsForUser(userId),
     db
       .select({
         documentId: documentChunks.documentId,
@@ -130,6 +133,7 @@ export async function getUserWorkspaceData(userId: number) {
     notes: userNotes,
     quizzes: userQuizzes,
     learningProfiles: userLearningProfiles,
+    roadmaps: userRoadmaps,
   };
 }
 

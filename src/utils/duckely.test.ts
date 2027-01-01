@@ -1,12 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CLASSIFICATION_POLICY_VERSION,
   buildClassificationCacheKey,
   buildLocalFallbackClassification,
   buildStructuredDocumentSample,
   buildStudentClassificationExplanation,
   computeLocalModuleSignals,
   deriveConservativeOutcome,
+  isClassificationOutdated,
+  normalizeAcademicText,
+  parseJevDecisionsResponse,
 } from './jevDecision.ts';
 import {
   classifyMoodleError,
@@ -24,7 +28,18 @@ import {
   normalizeGeminiModel,
 } from './aiModels.ts';
 import { validateAndNormalizeTimetableOutput } from './timetable.ts';
-import { shouldShowDocumentWarning } from './documentReview.ts';
+import {
+  formatDocCategoryLabel,
+  isClientClassificationOutdated,
+  shouldShowDocumentWarning,
+} from './documentReview.ts';
+import {
+  computeRoadmapProgress,
+  determineInitialObjectiveMode,
+  inferObjectiveKind,
+  resolveAllowedMilestoneTransition,
+  validatePedagogicalAction,
+} from './roadmap.ts';
 
 test('computeLocalModuleSignals detects matching module terms and filename codes', () => {
   const signals = computeLocalModuleSignals({
@@ -296,3 +311,144 @@ test('formatSessionLabel and declaredLevelToInitialDifficulty produce expected v
   assert.equal(declaredLevelToInitialDifficulty(4), 'exam_ready');
   assert.equal(declaredLevelToInitialDifficulty(5), 'exam_ready');
 });
+
+test('parseJevDecisionsResponse parses OpenRouter v1 answers envelope and results fallback', () => {
+  const fromAnswers = parseJevDecisionsResponse({
+    model: 'typesafe/jev-1.16',
+    answers: {
+      module_relevance: { answer: 'yes', probability: 0.91 },
+      document_category: { answer: 'lesson', probabilities: { lesson: 0.84, exercise: 0.1 } },
+      content_sufficient: { answer: true, probability: 0.98 },
+    },
+  });
+  assert.equal(fromAnswers.envelopeKey, 'answers');
+  assert.equal(fromAnswers.moduleRelevance?.answer, true);
+  assert.equal(fromAnswers.moduleRelevance?.probability, 0.91);
+  assert.equal(fromAnswers.docCategory?.answer, 'lesson');
+  assert.equal(fromAnswers.contentSufficient?.answer, true);
+
+  const fromResults = parseJevDecisionsResponse({
+    results: {
+      module_relevance: { answer: 'no', probability: 0.12 },
+      document_category: { answer: 'exercise', probability: 0.77 },
+      content_sufficient: { answer: 'true', probability: 0.95 },
+    },
+  });
+  assert.equal(fromResults.envelopeKey, 'results');
+  assert.equal(fromResults.moduleRelevance?.answer, false);
+  assert.equal(fromResults.docCategory?.answer, 'exercise');
+
+  const emptyEnvelope = parseJevDecisionsResponse({ id: 'dec-123' });
+  assert.equal(emptyEnvelope.envelopeKey, 'none');
+  assert.equal(emptyEnvelope.moduleRelevance, null);
+  assert.equal(emptyEnvelope.docCategory, null);
+  assert.equal(emptyEnvelope.contentSufficient, null);
+});
+
+test('deriveConservativeOutcome keeps relevant document calm even when docCategory is unclear', () => {
+  // Regression test for chafai 2.pptx in Electromagnétisme
+  const result = deriveConservativeOutcome({
+    wordCount: 817,
+    hasModule: true,
+    moduleRelevance: true,
+    moduleRelevanceProbability: 0.92,
+    contentSufficient: true,
+    contentSufficiencyProbability: 0.96,
+    docCategory: 'unclear',
+    categoryProbability: 0.35,
+  });
+  assert.equal(result.outcome, 'relevant');
+  assert.equal(result.needsReview, false);
+});
+
+test('normalizeAcademicText and computeLocalModuleSignals handle French accents and full-document text', () => {
+  assert.equal(normalizeAcademicText('Électromagnétisme'), normalizeAcademicText('ELECTROMAGNETISME'));
+  const padding = 'Introduction générale au cours de physique universitaire. '.repeat(250);
+  const tailTopic = 'Les équations de Maxwell en électromagnétisme décrivent le champ magnétique et le flux électrique.';
+  const signals = computeLocalModuleSignals({
+    filename: 'chafai 2.pptx',
+    displayTitle: 'chafai 2',
+    textSample: `${padding}\n\n${tailTopic}`,
+    moduleName: 'Electromagnétisme',
+    moduleCode: '',
+    moduleDescription: 'Champ électrique, magnétique, équations de Maxwell',
+  });
+  assert.ok(signals.keywordOverlap >= 0.5, `Expected full-document overlap >= 0.5, got ${signals.keywordOverlap}`);
+  assert.equal(signals.filenameMatchedModule, false);
+  assert.ok((signals.matchedTerms?.length ?? 0) > 0);
+});
+
+test('policy version marks legacy null-answer Jev records as outdated and invalidates cache key', () => {
+  const legacyRecord = {
+    policyVersion: undefined,
+    source: 'jev',
+    moduleRelevance: null,
+    docCategory: 'unclear',
+  } as never;
+  assert.equal(isClassificationOutdated(legacyRecord), true);
+  assert.equal(isClientClassificationOutdated(legacyRecord), true);
+
+  const freshRecord = {
+    policyVersion: CLASSIFICATION_POLICY_VERSION,
+    source: 'jev',
+    moduleRelevance: true,
+    docCategory: 'lesson',
+  } as never;
+  assert.equal(isClassificationOutdated(freshRecord), false);
+  assert.equal(isClientClassificationOutdated(freshRecord), false);
+  assert.equal(formatDocCategoryLabel('unclear'), 'Unknown type');
+  assert.equal(formatDocCategoryLabel('lesson'), 'Lesson');
+});
+
+test('roadmap objective mode, progress separation, and strict completion guardrails', () => {
+  assert.equal(determineInitialObjectiveMode(1), 'auto_foundations');
+  assert.equal(determineInitialObjectiveMode(3), 'ask_objective_existing');
+  assert.equal(determineInitialObjectiveMode(5), 'ask_objective_advanced');
+
+  // Cannot mark completed without verified evaluated student evidence
+  const blockedComplete = resolveAllowedMilestoneTransition({
+    currentStatus: 'in_progress',
+    requestedAction: 'mark_completed',
+    hasVerifiedCorrectEvidence: false,
+    hasIncorrectEvidence: false,
+  });
+  assert.equal(blockedComplete.status, 'in_progress');
+
+  const allowedComplete = resolveAllowedMilestoneTransition({
+    currentStatus: 'in_progress',
+    requestedAction: 'mark_completed',
+    hasVerifiedCorrectEvidence: true,
+    hasIncorrectEvidence: false,
+  });
+  assert.equal(allowedComplete.status, 'completed');
+  assert.equal(allowedComplete.isSelfReportedFamiliar, false);
+
+  // Self-reported familiarity never sets completed
+  const familiar = resolveAllowedMilestoneTransition({
+    currentStatus: 'upcoming',
+    requestedAction: 'mark_already_familiar',
+    hasVerifiedCorrectEvidence: false,
+    hasIncorrectEvidence: false,
+  });
+  assert.equal(familiar.status, 'already_familiar');
+  assert.equal(familiar.isSelfReportedFamiliar, true);
+
+  // Progress separates verified completion from self-reported familiar / skipped
+  const progress = computeRoadmapProgress([
+    { status: 'completed' },
+    { status: 'already_familiar' },
+    { status: 'skipped_by_student' },
+    { status: 'in_progress' },
+  ]);
+  assert.equal(progress.completedVerified, 1);
+  assert.equal(progress.alreadyFamiliar, 1);
+  assert.equal(progress.skippedByStudent, 1);
+  assert.equal(progress.verifiedPercent, 25);
+  assert.equal(progress.coveredPercent, 75);
+
+  assert.equal(validatePedagogicalAction('practice'), 'practice');
+  assert.equal(validatePedagogicalAction('invalid_method', 'explain'), 'explain');
+  assert.equal(inferObjectiveKind('Prepare for my final exam next week'), 'exam_prep');
+  assert.equal(inferObjectiveKind('Start from scratch with basics'), 'foundations');
+});
+

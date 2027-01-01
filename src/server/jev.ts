@@ -3,50 +3,22 @@ import type { DocumentAiClassification, DocumentSection, JevDocCategory } from '
 import type { DocumentType } from '../utils/classify.ts';
 import type { RawPageContent } from '../utils/rag.ts';
 import {
+  CLASSIFICATION_POLICY_VERSION,
   buildClassificationCacheKey,
   buildLocalFallbackClassification,
   buildStructuredDocumentSample,
   buildStudentClassificationExplanation,
   computeLocalModuleSignals,
   deriveConservativeOutcome,
+  isClassificationOutdated,
   mapCategoryToSuggestedSection,
+  parseJevDecisionsResponse,
 } from '../utils/jevDecision.ts';
-
-interface JevNoulResult {
-  type: 'noul';
-  answer: boolean;
-  probability: number;
-  confidence?: number;
-}
-
-interface JevChoiceResult {
-  type: 'choice';
-  answer: string;
-  probabilities?: Record<string, number>;
-  confidence?: number;
-}
-
-interface JevDecisionResponse {
-  id?: string;
-  model?: string;
-  object?: string;
-  results?: {
-    module_relevance?: JevNoulResult;
-    document_category?: JevChoiceResult;
-    content_sufficient?: JevNoulResult;
-  };
-  usage?: {
-    prompt_tokens?: number;
-    completion_tokens?: number;
-    total_tokens?: number;
-    cost?: number;
-  };
-}
 
 async function callOpenRouterDecisionsWithRetry(
   body: Record<string, unknown>,
   apiKey: string,
-): Promise<JevDecisionResponse> {
+): Promise<unknown> {
   let lastError: Error | null = null;
 
   for (let attempt = 0; attempt <= AI_CONFIG.jevMaxRetries; attempt++) {
@@ -75,7 +47,7 @@ async function callOpenRouterDecisionsWithRetry(
         throw new Error(`OpenRouter Jev request failed (HTTP ${response.status}): ${errText.slice(0, 200)}`);
       }
 
-      return (await response.json()) as JevDecisionResponse;
+      return await response.json();
     } catch (err) {
       lastError = err instanceof Error ? err : new Error(String(err));
       if (attempt >= AI_CONFIG.jevMaxRetries) {
@@ -89,10 +61,12 @@ async function callOpenRouterDecisionsWithRetry(
 }
 
 /**
- * Verifies document relevance, category (lesson vs exercise vs mixed vs other vs unclear),
- * and content sufficiency using OpenRouter Jev 1.16 Decisions API (`POST /api/v1/decisions`).
- * Samples across multiple pages preserving page numbers and headings.
- * Keeps content-hash + module-context caching unless `forceRefresh` is explicitly requested.
+ * Verifies document relevance (Dimension A) independently from academic category
+ * (Dimension B: lesson vs exercise vs mixed vs other vs unclear) using OpenRouter
+ * Jev 1.16 Decisions API (`POST /api/v1/decisions`).
+ *
+ * Uses policy-versioned caching so stale v1 results (which ignored `answers` or
+ * conflated category uncertainty with module mismatch) are never silently reused.
  */
 export async function classifyDocumentWithJev(params: {
   userId: number;
@@ -117,12 +91,14 @@ export async function classifyDocumentWithJev(params: {
     subjectName: params.moduleName || '',
     subjectDescription: params.moduleDescription || '',
     model,
+    policyVersion: CLASSIFICATION_POLICY_VERSION,
   });
 
-  // Return cached result when content hash + module context + model match (unless user clicked Re-check)
+  // Return cached result ONLY when content hash + module context + model + policy version match
   if (
     !params.forceRefresh &&
     params.cachedClassification &&
+    !isClassificationOutdated(params.cachedClassification) &&
     params.cachedClassification.cacheKey === cacheKey
   ) {
     await logAiUsage({
@@ -139,12 +115,14 @@ export async function classifyDocumentWithJev(params: {
 
   const structuredSample =
     params.pages && params.pages.length > 0
-      ? buildStructuredDocumentSample(params.pages, 4200)
-      : buildStructuredDocumentSample([{ pageNumber: 1, text: params.textSample }], 4200);
+      ? buildStructuredDocumentSample(params.pages, 4800)
+      : buildStructuredDocumentSample([{ pageNumber: 1, text: params.textSample }], 4800);
 
+  // Full-document local evidence (accent-insensitive, includes title, headings, filename)
   const localSignals = computeLocalModuleSignals({
     filename: params.filename,
-    textSample: `${params.displayTitle || ''} ${params.textSample}`,
+    displayTitle: params.displayTitle,
+    textSample: params.textSample,
     moduleName: params.moduleName || '',
     moduleCode: params.moduleCode,
     moduleDescription: params.moduleDescription,
@@ -154,6 +132,7 @@ export async function classifyDocumentWithJev(params: {
   if (localSignals.wordCount < 20) {
     return buildLocalFallbackClassification({
       filename: params.filename,
+      displayTitle: params.displayTitle,
       textSample: params.textSample,
       docType: params.localDocType,
       moduleName: params.moduleName,
@@ -167,6 +146,7 @@ export async function classifyDocumentWithJev(params: {
   if (!hasOpenRouterKey()) {
     return buildLocalFallbackClassification({
       filename: params.filename,
+      displayTitle: params.displayTitle,
       textSample: params.textSample,
       docType: params.localDocType,
       moduleName: params.moduleName,
@@ -184,7 +164,13 @@ export async function classifyDocumentWithJev(params: {
     params.displayTitle ? `Document title: ${params.displayTitle}` : '',
     `Current section chosen by student: ${params.currentSection}`,
     `Total word count: ${localSignals.wordCount}`,
-    `Keyword overlap score (title + sampled content vs module): ${localSignals.keywordOverlap}`,
+    `Full-document keyword overlap with module (accent-normalized): ${localSignals.keywordOverlap}`,
+    localSignals.matchedTerms?.length
+      ? `Matched module terms found: ${localSignals.matchedTerms.join(', ')}`
+      : '',
+    localSignals.headingsSample?.length
+      ? `Extracted document headings: ${localSignals.headingsSample.join(' | ')}`
+      : '',
     `Filename matches module name/code: ${localSignals.filenameMatchedModule ? 'yes' : 'no'}`,
     `Multi-page structured document excerpt (headings and page markers preserved):\n${structuredSample}`,
   ]
@@ -194,13 +180,13 @@ export async function classifyDocumentWithJev(params: {
   const questions: Record<string, unknown> = {
     document_category: {
       type: 'choice',
-      instructions: 'Classify the academic role of this university document based on headings, structure, and content across the sampled pages.',
+      instructions: 'Classify the academic role of this university document independently of which module it belongs to.',
       criteria: {
         lesson: 'Lecture slides, course notes, textbook chapter, theory explanation, definitions, or summary sheet (e.g., Cours1.pdf, Chapter 1).',
         exercise: 'Problem set, practical lab (TP/TD), worksheet, quiz, past exam, or worked solution/correction.',
         mixed: 'Contains both substantial lesson theory and multiple practice exercises/problems in the same file.',
         other: 'Administrative syllabus, timetable, cover page, bibliography, or unrelated material.',
-        unclear: 'Too fragmented, garbled, or ambiguous to classify reliably.',
+        unclear: 'Too fragmented, garbled, or ambiguous to determine whether it is a lesson or an exercise.',
       },
     },
     content_sufficient: {
@@ -216,40 +202,39 @@ export async function classifyDocumentWithJev(params: {
   if (params.moduleName) {
     questions.module_relevance = {
       type: 'noul',
-      instructions: `Does this document plausibly belong to or support the university module "${params.moduleName}"? Treat generic filenames (like Cours1.pdf) or broad introductory theory as plausible unless the content clearly belongs to a completely different academic discipline.`,
+      instructions: `Does this document belong to or support the university module "${params.moduleName}"? Judge ONLY topical relevance (ignore generic filenames like "chafai 2.pptx" or "Cours1.pdf", and ignore whether the document is a lesson vs an exercise). Accept French/English variants and accented/unaccented names.`,
       criteria: {
-        true: 'The document topics, terminology, concepts, or exercises match or reasonably support the specified module (including French/English translations of the subject name).',
-        false: 'Clear, direct contradictory evidence that this document belongs to an unrelated academic discipline (for example, organic chemistry notes inside a Java programming module).',
+        true: 'The document headings, concepts, vocabulary, or exercises belong to or support the specified module (including French/English translations).',
+        false: 'Clear, direct contradictory evidence that this document belongs to a completely unrelated academic discipline.',
       },
     };
   }
 
   try {
     const apiKey = getOpenRouterKey();
-    const res = await callOpenRouterDecisionsWithRetry({ model, state, questions }, apiKey);
-
-    const rel = res.results?.module_relevance;
-    const cat = res.results?.document_category;
-    const suf = res.results?.content_sufficient;
+    const rawResponse = await callOpenRouterDecisionsWithRetry({ model, state, questions }, apiKey);
+    const parsed = parseJevDecisionsResponse(rawResponse);
 
     const validCategories: JevDocCategory[] = ['lesson', 'exercise', 'mixed', 'other', 'unclear'];
+    const rawCat = parsed.docCategory?.answer;
     const docCategory: JevDocCategory =
-      cat && validCategories.includes(cat.answer as JevDocCategory)
-        ? (cat.answer as JevDocCategory)
+      rawCat && validCategories.includes(rawCat as JevDocCategory)
+        ? (rawCat as JevDocCategory)
         : 'unclear';
-    const categoryProbabilities = cat?.probabilities || {};
+    const categoryProbabilities = parsed.docCategory?.probabilities || {};
     const categoryProb =
       typeof categoryProbabilities[docCategory] === 'number'
         ? categoryProbabilities[docCategory]
-        : typeof cat?.confidence === 'number'
-          ? cat.confidence
-          : null;
+        : parsed.docCategory?.confidence ?? null;
 
-    const contentSufficient = suf ? Boolean(suf.answer) : localSignals.wordCount >= 25;
-    const contentSufficiencyProbability = suf && typeof suf.probability === 'number' ? suf.probability : null;
-    const moduleRelevance = params.moduleName && rel ? Boolean(rel.answer) : null;
+    const contentSufficient = parsed.contentSufficient
+      ? parsed.contentSufficient.answer
+      : localSignals.wordCount >= 25;
+    const contentSufficiencyProbability = parsed.contentSufficient?.probability ?? null;
+    const moduleRelevance =
+      params.moduleName && parsed.moduleRelevance ? parsed.moduleRelevance.answer : null;
     const moduleRelevanceProbability =
-      params.moduleName && rel && typeof rel.probability === 'number' ? rel.probability : null;
+      params.moduleName && parsed.moduleRelevance ? parsed.moduleRelevance.probability : null;
 
     const { outcome, confidenceLabel, needsReview } = deriveConservativeOutcome({
       wordCount: localSignals.wordCount,
@@ -260,21 +245,33 @@ export async function classifyDocumentWithJev(params: {
       contentSufficiencyProbability,
       docCategory,
       categoryProbability: categoryProb,
+      localSignals,
     });
 
+    // When docCategory === 'unclear', mapCategoryToSuggestedSection returns null so the
+    // student's chosen section is preserved and NEVER raises a section-mismatch warning.
     const suggestedSection = mapCategoryToSuggestedSection(docCategory);
-    const sectionMismatch = Boolean(suggestedSection && suggestedSection !== params.currentSection);
-    const costUsd = typeof res.usage?.cost === 'number' ? res.usage.cost : null;
+    const sectionMismatch =
+      outcome === 'relevant' &&
+      docCategory !== 'unclear' &&
+      Boolean(suggestedSection && suggestedSection !== params.currentSection);
 
     await logAiUsage({
       userId: params.userId,
       service: 'openrouter_jev',
-      model: res.model || model,
-      promptTokens: res.usage?.prompt_tokens ?? 0,
-      completionTokens: res.usage?.completion_tokens ?? 0,
-      costUsd,
+      model: parsed.model || model,
+      promptTokens: parsed.promptTokens,
+      completionTokens: parsed.completionTokens,
+      costUsd: parsed.costUsd,
       cacheHit: false,
     });
+
+    if (parsed.unexpectedFields.length > 0) {
+      console.warn(
+        `OpenRouter Jev response diagnostics for "${params.filename}" (envelope=${parsed.envelopeKey}):`,
+        parsed.unexpectedFields.join(', '),
+      );
+    }
 
     return {
       moduleRelevance,
@@ -295,12 +292,17 @@ export async function classifyDocumentWithJev(params: {
       suggestedSection,
       needsReview: needsReview || sectionMismatch,
       source: 'jev',
-      model: res.model || model,
+      model: parsed.model || model,
+      policyVersion: CLASSIFICATION_POLICY_VERSION,
       cacheKey,
       classifiedAt: new Date().toISOString(),
       cacheHit: false,
-      costUsd,
+      costUsd: parsed.costUsd,
       localSignals,
+      diagnostics: {
+        envelopeKey: parsed.envelopeKey,
+        unexpectedFields: parsed.unexpectedFields,
+      },
     };
   } catch (err) {
     console.warn(
@@ -309,6 +311,7 @@ export async function classifyDocumentWithJev(params: {
     );
     return buildLocalFallbackClassification({
       filename: params.filename,
+      displayTitle: params.displayTitle,
       textSample: params.textSample,
       docType: params.localDocType,
       moduleName: params.moduleName,

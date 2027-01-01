@@ -86,6 +86,7 @@ export interface DocumentAiClassification {
   needsReview: boolean;
   source: 'jev' | 'local_heuristic';
   model: string | null;
+  policyVersion?: string;
   cacheKey: string;
   classifiedAt: string;
   cacheHit: boolean;
@@ -94,6 +95,14 @@ export interface DocumentAiClassification {
     keywordOverlap: number;
     wordCount: number;
     filenameMatchedModule: boolean;
+    titleMatchedModule?: boolean;
+    headingMatchedModule?: boolean;
+    matchedTerms?: string[];
+    headingsSample?: string[];
+  };
+  diagnostics?: {
+    envelopeKey: 'answers' | 'results' | 'none';
+    unexpectedFields: string[];
   };
 }
 
@@ -117,6 +126,15 @@ export interface SessionMemoryPayload {
 
 export type DocumentReviewState = 'pending_review' | 'accepted' | 'moved';
 export type TutorSessionStatus = 'active' | 'archived';
+export type LearningRoadmapStatus = 'active' | 'archived';
+export type RoadmapMilestoneStatusDb =
+  | 'upcoming'
+  | 'in_progress'
+  | 'completed'
+  | 'needs_review'
+  | 'skipped_by_student'
+  | 'already_familiar';
+export type TutorObjectiveStatus = 'pending' | 'confirmed';
 
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
@@ -236,6 +254,51 @@ export const concepts = pgTable('concepts', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+// Normalized Learning Roadmaps scoped to authenticated student + module
+export const learningRoadmaps = pgTable('learning_roadmaps', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  subjectId: integer('subject_id')
+    .references(() => subjects.id, { onDelete: 'cascade' })
+    .notNull(),
+  objective: text('objective').notNull(),
+  objectiveKind: text('objective_kind').notNull().default('foundations'), // foundations | review | exercises | exam_prep | diagnose_gaps | advanced | custom
+  title: text('title').notNull(),
+  summary: text('summary').notNull().default(''),
+  status: text('status').notNull().default('active'), // active | archived
+  sourceBasis: text('source_basis').notNull().default('general_curriculum'), // course_documents | mixed | general_curriculum
+  sourceLimitationNote: text('source_limitation_note').notNull().default(''),
+  nextRecommendedAction: text('next_recommended_action').notNull().default(''),
+  currentMilestoneId: integer('current_milestone_id'),
+  idempotencyKey: text('idempotency_key'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
+export const roadmapMilestones = pgTable('roadmap_milestones', {
+  id: serial('id').primaryKey(),
+  roadmapId: integer('roadmap_id')
+    .references(() => learningRoadmaps.id, { onDelete: 'cascade' })
+    .notNull(),
+  userId: integer('user_id')
+    .references(() => users.id, { onDelete: 'cascade' })
+    .notNull(),
+  position: integer('position').notNull().default(1),
+  title: text('title').notNull(),
+  description: text('description').notNull().default(''),
+  prerequisites: jsonb('prerequisites').$type<string[]>().notNull().default([]),
+  documentRefs: jsonb('document_refs')
+    .$type<Array<{ documentId: number; documentName: string; sectionTitle?: string | null }>>()
+    .notNull()
+    .default([]),
+  status: text('status').notNull().default('upcoming'), // upcoming | in_progress | completed | needs_review | skipped_by_student | already_familiar
+  masteryEvidenceNote: text('mastery_evidence_note').notNull().default(''),
+  isSelfReportedFamiliar: boolean('is_self_reported_familiar').notNull().default(false),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});
+
 export const tutorSessions = pgTable('tutor_sessions', {
   id: serial('id').primaryKey(),
   userId: integer('user_id')
@@ -247,9 +310,15 @@ export const tutorSessions = pgTable('tutor_sessions', {
   conceptId: integer('concept_id').references(() => concepts.id, {
     onDelete: 'set null',
   }),
+  roadmapId: integer('roadmap_id').references(() => learningRoadmaps.id, {
+    onDelete: 'set null',
+  }),
+  learningObjective: text('learning_objective').notNull().default(''),
+  objectiveStatus: text('objective_status').notNull().default('pending'), // pending | confirmed
+  initIdempotencyKey: text('init_idempotency_key'),
   title: text('title').notNull(),
   mode: text('mode').notNull().default('tutor'), // tutor | rag_chat
-  learningStage: text('learning_stage').notNull().default('diagnose'), // diagnose | explain | demonstrate | question | evaluate | adapt | practice | validate
+  learningStage: text('learning_stage').notNull().default('diagnose'), // adaptive pedagogical method tool (NOT a linear stage)
   difficulty: text('difficulty').notNull().default('beginner'), // beginner | intermediate | exam_ready
   language: text('language').notNull().default('en'),
   status: text('status').notNull().default('active'), // active | archived

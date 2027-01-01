@@ -9,10 +9,17 @@ import type {
   MoodleCourseSummary,
   QuizQuestion,
   SessionMemoryPayload,
+  TutorObjectiveStatus,
   TutorSessionStatus,
 } from '../db/schema.ts';
 import type { DocumentType } from '../utils/classify.ts';
 import type { LearningStage, MasteryStatus } from '../utils/mastery.ts';
+import type {
+  MilestoneDocumentRef,
+  RoadmapMilestoneStatus,
+  RoadmapObjectiveKind,
+  RoadmapProgressSummary,
+} from '../utils/roadmap.ts';
 
 export type NavTab = 'home' | 'courses' | 'tutor' | 'practice' | 'progress' | 'settings';
 
@@ -100,6 +107,9 @@ export interface TutorSessionRecord {
   id: number;
   subjectId: number | null;
   conceptId: number | null;
+  roadmapId?: number | null;
+  learningObjective?: string | null;
+  objectiveStatus?: TutorObjectiveStatus;
   title: string;
   mode: 'tutor' | 'rag_chat';
   learningStage: LearningStage;
@@ -113,6 +123,38 @@ export interface TutorSessionRecord {
   summaryExchangeCount?: number;
   updatedAt: string;
   messages?: TutorMessageRecord[];
+}
+
+export interface RoadmapMilestoneRecord {
+  id: number;
+  roadmapId: number;
+  position: number;
+  title: string;
+  description: string;
+  prerequisites: string[];
+  documentRefs: MilestoneDocumentRef[];
+  status: RoadmapMilestoneStatus;
+  masteryEvidenceNote: string;
+  isSelfReportedFamiliar: boolean;
+  updatedAt: string;
+}
+
+export interface RoadmapRecord {
+  id: number;
+  subjectId: number;
+  objective: string;
+  objectiveKind: RoadmapObjectiveKind;
+  title: string;
+  summary: string;
+  status: 'active' | 'archived';
+  sourceBasis: 'course_documents' | 'mixed' | 'general_curriculum';
+  sourceLimitationNote: string;
+  nextRecommendedAction: string;
+  currentMilestoneId: number | null;
+  createdAt: string;
+  updatedAt: string;
+  milestones: RoadmapMilestoneRecord[];
+  progress: RoadmapProgressSummary;
 }
 
 export interface LearningProfileRecord {
@@ -205,6 +247,7 @@ export interface WorkspacePayload {
   notes: StudyNoteRecord[];
   quizzes: QuizRecord[];
   learningProfiles?: LearningProfileRecord[];
+  roadmaps?: RoadmapRecord[];
   moodleConnection?: PublicMoodleConnection | null;
 }
 
@@ -502,11 +545,99 @@ export function buildSamplePreviewWorkspace(): WorkspacePayload {
         updatedAt: now,
       },
     ],
+    roadmaps: [
+      {
+        id: 1,
+        subjectId: 1,
+        objective: 'Master relational normalization up to 3NF and solve TP3 cleanly',
+        objectiveKind: 'exam_prep',
+        title: 'Relational Normalization Roadmap',
+        summary: 'Guided sequence from composite primary keys through 2NF and 3NF using your uploaded Chapter 3 and TP3 documents.',
+        status: 'active',
+        sourceBasis: 'course_documents',
+        sourceLimitationNote: '',
+        nextRecommendedAction: 'Split OrderLine into two tables to eliminate the partial dependency.',
+        currentMilestoneId: 2,
+        createdAt: now,
+        updatedAt: now,
+        progress: {
+          total: 4,
+          completedVerified: 1,
+          alreadyFamiliar: 0,
+          skippedByStudent: 0,
+          needsReview: 1,
+          inProgress: 1,
+          upcoming: 1,
+          verifiedPercent: 25,
+          coveredPercent: 25,
+        },
+        milestones: [
+          {
+            id: 1,
+            roadmapId: 1,
+            position: 1,
+            title: 'Keys & First Normal Form (1NF)',
+            description: 'Identify candidate keys, composite primary keys, and atomic attributes.',
+            prerequisites: [],
+            documentRefs: [{ documentId: 101, documentName: 'CS204_Relational_Databases_Ch3.pdf' }],
+            status: 'completed',
+            masteryEvidenceNote: 'Correctly identified (order_id, product_id) as the composite primary key.',
+            isSelfReportedFamiliar: false,
+            updatedAt: now,
+          },
+          {
+            id: 2,
+            roadmapId: 1,
+            position: 2,
+            title: 'Partial Dependencies & 2NF',
+            description: 'Spot attributes depending on only part of a composite key and decompose safely.',
+            prerequisites: ['Keys & First Normal Form (1NF)'],
+            documentRefs: [
+              { documentId: 101, documentName: 'CS204_Relational_Databases_Ch3.pdf' },
+              { documentId: 102, documentName: 'CS204_TP3_SQL_Normalization.pdf' },
+            ],
+            status: 'in_progress',
+            masteryEvidenceNote: 'Working through OrderLine decomposition from TP3 Exercise 2.',
+            isSelfReportedFamiliar: false,
+            updatedAt: now,
+          },
+          {
+            id: 3,
+            roadmapId: 1,
+            position: 3,
+            title: 'Transitive Dependencies & 3NF',
+            description: 'Remove non-key attributes that depend on other non-key attributes.',
+            prerequisites: ['Partial Dependencies & 2NF'],
+            documentRefs: [{ documentId: 101, documentName: 'CS204_Relational_Databases_Ch3.pdf' }],
+            status: 'needs_review',
+            masteryEvidenceNote: 'Earlier quiz showed difficulty spotting transitive dependencies.',
+            isSelfReportedFamiliar: false,
+            updatedAt: now,
+          },
+          {
+            id: 4,
+            roadmapId: 1,
+            position: 4,
+            title: 'Full TP3 Exam-Style Check',
+            description: 'Normalize a multi-entity schema from raw table to 3NF without hints.',
+            prerequisites: ['Transitive Dependencies & 3NF'],
+            documentRefs: [{ documentId: 102, documentName: 'CS204_TP3_SQL_Normalization.pdf' }],
+            status: 'upcoming',
+            masteryEvidenceNote: '',
+            isSelfReportedFamiliar: false,
+            updatedAt: now,
+          },
+        ],
+      },
+    ],
     sessions: [
       {
         id: 501,
         subjectId: 1,
         conceptId: 12,
+        roadmapId: 1,
+        learningObjective: 'Master relational normalization up to 3NF and solve TP3 cleanly',
+        objectiveStatus: 'confirmed',
         title: 'Session 1',
         mode: 'tutor',
         learningStage: 'question',

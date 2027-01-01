@@ -15,6 +15,13 @@ import {
   type TimetableExtractionResult,
 } from '../utils/timetable.ts';
 import { AI_CONFIG } from './aiConfig.ts';
+import type { AdaptiveMilestoneUpdate, RoadmapObjectiveKind } from '../utils/roadmap.ts';
+import {
+  buildNeutralFallbackMilestones,
+  inferObjectiveKind,
+  validatePedagogicalAction,
+} from '../utils/roadmap.ts';
+import { getDeclaredLevelLabel } from '../utils/memoryLogic.ts';
 
 const apiKey = process.env['GEMINI_API_KEY'];
 
@@ -178,6 +185,14 @@ export interface TutorTurnOutput {
   difficulty: 'beginner' | 'intermediate' | 'exam_ready';
   evaluation: EvaluationPayload | null;
   conceptName: string | null;
+  objectiveUpdate: {
+    shouldUpdate: boolean;
+    objective: string;
+    objectiveKind: RoadmapObjectiveKind;
+    isNewObjective: boolean;
+  } | null;
+  roadmapUpdates: AdaptiveMilestoneUpdate[];
+  nextRecommendedAction: string | null;
 }
 
 export async function runTutorTurn(params: {
@@ -192,6 +207,9 @@ export async function runTutorTurn(params: {
   retrievedChunks: RetrievedChunkResult[];
   requestHint?: boolean;
   memoryContext?: string;
+  roadmapContext?: string;
+  learningObjective?: string;
+  objectiveStatus?: 'pending' | 'confirmed';
   declaredLevel?: number | null;
 }): Promise<TutorTurnOutput> {
   ensureKey();
@@ -207,6 +225,9 @@ export async function runTutorTurn(params: {
     retrievedChunks,
     requestHint,
     memoryContext,
+    roadmapContext,
+    learningObjective,
+    objectiveStatus,
     declaredLevel,
   } = params;
 
@@ -216,39 +237,59 @@ export async function runTutorTurn(params: {
     .map((m) => `${m.role === 'student' ? 'Student' : `Tutor (${m.stage})`}: ${m.content}`)
     .join('\n\n');
 
+  const levelLabel = getDeclaredLevelLabel(declaredLevel);
   const declaredLevelNote =
     typeof declaredLevel === 'number' && declaredLevel >= 1 && declaredLevel <= 5
-      ? `Student self-declared starting level for this module: ${declaredLevel}/5 (use only to calibrate initial tone and scaffolding; NEVER assume mastery without demonstrated student answers).`
+      ? `Student self-declared starting level for "${subjectName}": ${declaredLevel}/5 (${levelLabel || 'Declared'}). Use this to calibrate teaching pace, starting depth, and scaffolding. NEVER overwrite or treat self-declared level as verified mastery — verified mastery comes exclusively from demonstrated student answers.`
+      : '';
+
+  const objectiveNote =
+    mode === 'tutor'
+      ? objectiveStatus === 'pending'
+        ? `CURRENT OBJECTIVE STATUS: PENDING. The student is telling you what they want to achieve in "${subjectName}". Identify their clear goal and set objectiveUpdate.shouldUpdate=true with a concise objective string and objectiveKind, then immediately begin addressing that goal (or ask one brief clarifying question only if truly vague).`
+        : `CURRENT LEARNING OBJECTIVE: "${learningObjective || 'Understand this module clearly'}". If the student explicitly asks to change their goal (e.g., "stop theory and focus on exercises", "prepare for my exam instead"), set objectiveUpdate.shouldUpdate=true and objectiveUpdate.isNewObjective=true.`
       : '';
 
   const systemInstruction =
     mode === 'rag_chat'
-      ? `You are Duckely AI Tutor operating in Source-Grounded Q&A mode for the university module "${subjectName}".
+      ? `You are Duckely AI Tutor operating in Source-Grounded Course Q&A mode for the university module "${subjectName}".
 Respond in clear English unless the student explicitly writes in another language (preferred: ${language}).
 ${declaredLevelNote}
-GROUNDING RULES (strict):
-- Answer primarily from the provided course sources [S1], [S2], ...
+COURSE Q&A RULES (strict — distinct from Guided Tutor):
+- Answer the student's question directly and clearly using the provided course sources [S1], [S2], ...
+- Do NOT force the student through tutoring exercises, Socratic steps, or pedagogical stages.
+- Do NOT mutate the Learning Roadmap (always leave roadmapUpdates empty and objectiveUpdate.shouldUpdate=false).
 - Cite sources inline using [S1], [S2] ONLY if the passage genuinely supports the statement.
 - NEVER fabricate document names, page numbers, citations, or official exam solutions.
 - If the provided sources do NOT contain enough information, state that limitation clearly first, set knowledgeOrigin to "general" or "mixed", and clearly separate course facts from supplementary general knowledge.
 - Populate usedSourceIndices with 1-based integers matching ONLY the [S#] passages you relied on.`
-      : `You are Duckely AI Tutor, a clear, focused university tutor for "${subjectName}" (focus concept: "${conceptName || 'general course topic'}").
+      : `You are Duckely AI Tutor, an adaptive personal university tutor for "${subjectName}" (focus: "${conceptName || subjectName}").
 Respond in clear English unless the student explicitly writes in another language (preferred: ${language}).
 ${declaredLevelNote}
-PEDAGOGICAL LOOP:
-DIAGNOSE -> EXPLAIN -> DEMONSTRATE -> QUESTION -> EVALUATE -> ADAPT -> PRACTICE -> VALIDATE.
-Current stage: ${currentStage}. Current difficulty: ${difficulty}.
-RULES:
-- NEVER dump long textbook walls of text. Teach ONE focused concept step at a time (concise, respectful, clear).
-- Always end with an engaging question or micro-task that checks real reasoning (unless giving a hint requested by the student).
-- Give hints BEFORE revealing complete solutions. If requestHint is true, provide ONLY a progressive hint in hintText and guide the student to try again.
-- When the student answers a previous question, fill the evaluation object honestly (verdict: correct | partial | incorrect | insufficient_answer, pinpoint any misconception, recommend difficultyAdjustment and masteryDelta: +1 for correct independent answer, 0 for partial/unclear, -1 for incorrect).
-- Never claim a student mastered a topic simply because you explained it — require demonstrated reasoning.
-- Use examples from the student's uploaded documents whenever available.
-- Cite sources inline using [S1], [S2] ONLY from the provided sources block. Never fabricate citations.
-- Distinguish clearly between uploaded document facts and supplementary general knowledge via knowledgeOrigin ("documents" | "mixed" | "general").`;
+${objectiveNote}
+
+ADAPTIVE PEDAGOGICAL TOOLKIT (NOT A FIXED SEQUENCE):
+Available methods: diagnose | explain | demonstrate | question | evaluate | adapt | practice | validate.
+CRITICAL: These 8 methods are flexible teaching TOOLS, NOT mandatory numbered steps!
+- You may SKIP, REPEAT, COMBINE, or REORDER any method whenever it helps the student learn faster.
+- Do NOT re-explain concepts the student already said they know or already demonstrated accurately.
+- If the student says "I already understand X, let's move to Y": acknowledge their self-reported familiarity, emit a roadmapUpdate with action="mark_already_familiar" for X (NEVER "mark_completed" — self-report is NOT verified mastery!), set Y to "set_in_progress", and immediately teach Y.
+- If the student demonstrates an independently correct, well-reasoned answer: set didEvaluateAnswer=true, verdict="correct", emit roadmapUpdate action="mark_completed" ONLY for that milestone, raise difficulty if appropriate, and move forward immediately.
+- If the student gives an incorrect or confused answer: pinpoint the misconception, set didEvaluateAnswer=true, verdict="incorrect" or "partial", return to a clearer explanation or demonstration, and mark the milestone "needs_review" when appropriate.
+- If the student asks to jump directly to exercises or exam problems: switch directly to "practice" and update the roadmap nextRecommendedAction.
+- For Level 5 (advanced) students: skip introductory fluff and prioritize hard problems, subtle edge cases, exam-level reasoning, and gap finding.
+- For Level 1 (starting from zero) students: scaffold gently from real prerequisites and core intuition, one focused concept at a time.
+
+TEACHING RULES:
+- Never dump giant textbook walls of text. Focus on ONE clear concept or problem at a time.
+- Give hints BEFORE full solutions. If requestHint is true, put a progressive hint in hintText and guide the student to try again.
+- Never claim a concept is mastered merely because you explained it — require actual student reasoning.
+- Use uploaded course documents and cite [S1], [S2] ONLY from the provided sources block. Never fabricate citations.
+- Distinguish uploaded course facts from supplementary general knowledge via knowledgeOrigin ("documents" | "mixed" | "general").
+- Populate roadmapUpdates whenever milestone status or focus should evolve (actions: set_in_progress | mark_completed | mark_needs_review | mark_already_familiar | mark_skipped_by_student | add_milestone).`;
 
   const prompt = [
+    roadmapContext ? roadmapContext : '',
     memoryContext ? memoryContext : '',
     `RETRIEVED COURSE SOURCES:\n${sourcesBlock}`,
     `RECENT CONVERSATION (Layer 1):\n${recentHistory || '(Start of session)'}`,
@@ -276,7 +317,6 @@ RULES:
           usedSourceIndices: {
             type: 'array',
             items: { type: 'integer' },
-            description: '1-based indices of passages from RETRIEVED COURSE SOURCES actually used.',
           },
           knowledgeOrigin: {
             type: 'string',
@@ -284,11 +324,11 @@ RULES:
           },
           hintText: {
             type: 'string',
-            description: 'Optional guiding hint if helpful, or empty string.',
           },
           nextStage: {
             type: 'string',
             enum: ['diagnose', 'explain', 'demonstrate', 'question', 'evaluate', 'adapt', 'practice', 'validate'],
+            description: 'The primary pedagogical tool used in this reply (free choice, not linear).',
           },
           difficulty: {
             type: 'string',
@@ -296,7 +336,10 @@ RULES:
           },
           conceptName: {
             type: 'string',
-            description: 'Short name of the primary concept being taught (2-5 words), or empty string.',
+          },
+          nextRecommendedAction: {
+            type: 'string',
+            description: 'Short plain-English suggestion for what the student should do next.',
           },
           didEvaluateAnswer: { type: 'boolean' },
           evaluation: {
@@ -320,6 +363,43 @@ RULES:
             },
             required: ['verdict', 'misconception', 'feedbackSummary', 'nextStage', 'difficultyAdjustment', 'masteryDelta'],
           },
+          objectiveUpdate: {
+            type: 'object',
+            properties: {
+              shouldUpdate: { type: 'boolean' },
+              objective: { type: 'string' },
+              objectiveKind: {
+                type: 'string',
+                enum: ['foundations', 'review', 'exercises', 'exam_prep', 'diagnose_gaps', 'advanced', 'custom'],
+              },
+              isNewObjective: { type: 'boolean' },
+            },
+            required: ['shouldUpdate', 'objective', 'objectiveKind', 'isNewObjective'],
+          },
+          roadmapUpdates: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                milestoneTitle: { type: 'string' },
+                action: {
+                  type: 'string',
+                  enum: [
+                    'set_in_progress',
+                    'mark_completed',
+                    'mark_needs_review',
+                    'mark_already_familiar',
+                    'mark_skipped_by_student',
+                    'add_milestone',
+                  ],
+                },
+                description: { type: 'string' },
+                evidenceNote: { type: 'string' },
+                insertAfterTitle: { type: 'string' },
+              },
+              required: ['milestoneTitle', 'action'],
+            },
+          },
         },
         required: [
           'content',
@@ -329,7 +409,10 @@ RULES:
           'nextStage',
           'difficulty',
           'conceptName',
+          'nextRecommendedAction',
           'didEvaluateAnswer',
+          'objectiveUpdate',
+          'roadmapUpdates',
         ],
       },
     },
@@ -352,24 +435,76 @@ RULES:
         ? raw.knowledgeOrigin
         : 'documents';
 
-  const validStages: LearningStage[] = [
-    'diagnose', 'explain', 'demonstrate', 'question', 'evaluate', 'adapt', 'practice', 'validate',
-  ];
-  const nextStage: LearningStage = validStages.includes(raw.nextStage) ? raw.nextStage : currentStage;
+  const nextStage = validatePedagogicalAction(raw.nextStage, currentStage);
   const validDifficulties = ['beginner', 'intermediate', 'exam_ready'] as const;
   const nextDiff = validDifficulties.includes(raw.difficulty) ? raw.difficulty : difficulty;
 
   let evaluation: EvaluationPayload | null = null;
   if (raw.didEvaluateAnswer && raw.evaluation && mode === 'tutor') {
+    const validVerdicts = ['correct', 'partial', 'incorrect', 'insufficient_answer'] as const;
+    const verdict = validVerdicts.includes(raw.evaluation.verdict) ? raw.evaluation.verdict : 'partial';
+    const validAdj = ['decrease', 'maintain', 'increase'] as const;
     evaluation = {
-      verdict: raw.evaluation.verdict || 'partial',
-      misconception: raw.evaluation.misconception?.trim() || null,
-      feedbackSummary: raw.evaluation.feedbackSummary?.trim() || '',
-      nextStage: validStages.includes(raw.evaluation.nextStage) ? raw.evaluation.nextStage : nextStage,
-      difficultyAdjustment: raw.evaluation.difficultyAdjustment || 'maintain',
-      masteryDelta: typeof raw.evaluation.masteryDelta === 'number' ? raw.evaluation.masteryDelta : 0,
+      verdict,
+      misconception: typeof raw.evaluation.misconception === 'string' && raw.evaluation.misconception.trim()
+        ? raw.evaluation.misconception.trim().slice(0, 240)
+        : null,
+      feedbackSummary: typeof raw.evaluation.feedbackSummary === 'string'
+        ? raw.evaluation.feedbackSummary.trim().slice(0, 280)
+        : '',
+      nextStage: validatePedagogicalAction(raw.evaluation.nextStage, nextStage),
+      difficultyAdjustment: validAdj.includes(raw.evaluation.difficultyAdjustment)
+        ? raw.evaluation.difficultyAdjustment
+        : 'maintain',
+      masteryDelta: typeof raw.evaluation.masteryDelta === 'number'
+        ? Math.max(-1, Math.min(1, Math.round(raw.evaluation.masteryDelta)))
+        : 0,
     };
   }
+
+  const validObjKinds: RoadmapObjectiveKind[] = [
+    'foundations', 'review', 'exercises', 'exam_prep', 'diagnose_gaps', 'advanced', 'custom',
+  ];
+  const objectiveUpdate =
+    mode === 'tutor' && raw.objectiveUpdate?.shouldUpdate && typeof raw.objectiveUpdate.objective === 'string' && raw.objectiveUpdate.objective.trim()
+      ? {
+          shouldUpdate: true,
+          objective: raw.objectiveUpdate.objective.trim().slice(0, 200),
+          objectiveKind: validObjKinds.includes(raw.objectiveUpdate.objectiveKind)
+            ? raw.objectiveUpdate.objectiveKind
+            : inferObjectiveKind(raw.objectiveUpdate.objective),
+          isNewObjective: Boolean(raw.objectiveUpdate.isNewObjective),
+        }
+      : null;
+
+  const validUpdateActions = [
+    'set_in_progress',
+    'mark_completed',
+    'mark_needs_review',
+    'mark_already_familiar',
+    'mark_skipped_by_student',
+    'add_milestone',
+  ] as const;
+
+  const roadmapUpdates: AdaptiveMilestoneUpdate[] =
+    mode === 'tutor' && Array.isArray(raw.roadmapUpdates)
+      ? raw.roadmapUpdates
+          .filter(
+            (u: Record<string, unknown>) =>
+              u &&
+              typeof u.milestoneTitle === 'string' &&
+              u.milestoneTitle.trim().length > 0 &&
+              validUpdateActions.includes(u.action as (typeof validUpdateActions)[number]),
+          )
+          .slice(0, 5)
+          .map((u: Record<string, unknown>) => ({
+            milestoneTitle: String(u.milestoneTitle).trim().slice(0, 120),
+            action: u.action as AdaptiveMilestoneUpdate['action'],
+            description: typeof u.description === 'string' ? u.description.trim().slice(0, 240) : undefined,
+            evidenceNote: typeof u.evidenceNote === 'string' ? u.evidenceNote.trim().slice(0, 180) : undefined,
+            insertAfterTitle: typeof u.insertAfterTitle === 'string' ? u.insertAfterTitle.trim().slice(0, 120) : undefined,
+          }))
+      : [];
 
   return {
     content: typeof raw.content === 'string' && raw.content.trim()
@@ -382,6 +517,281 @@ RULES:
     difficulty: nextDiff,
     evaluation,
     conceptName: typeof raw.conceptName === 'string' && raw.conceptName.trim() ? raw.conceptName.trim().slice(0, 80) : null,
+    objectiveUpdate,
+    roadmapUpdates,
+    nextRecommendedAction:
+      typeof raw.nextRecommendedAction === 'string' && raw.nextRecommendedAction.trim()
+        ? raw.nextRecommendedAction.trim().slice(0, 200)
+        : null,
+  };
+}
+
+export interface GeneratedRoadmapSpec {
+  title: string;
+  summary: string;
+  sourceBasis: 'course_documents' | 'mixed' | 'general_curriculum';
+  sourceLimitationNote: string;
+  nextRecommendedAction: string;
+  milestones: Array<{
+    title: string;
+    description: string;
+    prerequisites: string[];
+    documentRefNames: string[];
+  }>;
+}
+
+/**
+ * Generates a tailored, objective-specific Learning Roadmap grounded primarily in
+ * the student's uploaded course materials (never a fixed universal syllabus).
+ */
+export async function generateLearningRoadmapWithAI(params: {
+  subjectName: string;
+  subjectDescription?: string;
+  declaredLevel: number | null;
+  objective: string;
+  objectiveKind: RoadmapObjectiveKind;
+  language: string;
+  documentSummaries: Array<{ documentName: string; section: string; headings: string[]; excerpt: string }>;
+  existingCompletedTitles?: string[];
+}): Promise<GeneratedRoadmapSpec> {
+  const hasDocs = params.documentSummaries.length > 0;
+  const docNames = params.documentSummaries.map((d) => d.documentName);
+
+  if (!hasGeminiKey()) {
+    return {
+      title: `${params.subjectName} — Learning Path`,
+      summary: `Tailored study plan for "${params.objective}".`,
+      sourceBasis: hasDocs ? 'mixed' : 'general_curriculum',
+      sourceLimitationNote: hasDocs
+        ? 'Generated locally because live AI generation is not configured.'
+        : 'No documents uploaded yet; this is a general outline until you add course files.',
+      nextRecommendedAction: 'Start with the first milestone and answer the tutor check question.',
+      milestones: buildNeutralFallbackMilestones(params.subjectName, params.objectiveKind, docNames).map((m) => ({
+        ...m,
+        documentRefNames: docNames.slice(0, 1),
+      })),
+    };
+  }
+
+  const docsBlock = hasDocs
+    ? params.documentSummaries
+        .slice(0, 8)
+        .map(
+          (d, i) =>
+            `[D${i + 1}] "${d.documentName}" (${d.section})\nHeadings: ${d.headings.slice(0, 8).join(' | ') || 'none detected'}\nExcerpt: ${d.excerpt.slice(0, 480)}`,
+        )
+        .join('\n\n')
+    : 'NO COURSE DOCUMENTS UPLOADED YET FOR THIS MODULE.';
+
+  const levelDesc =
+    typeof params.declaredLevel === 'number'
+      ? `${params.declaredLevel}/5 (${getDeclaredLevelLabel(params.declaredLevel) || 'Declared'})`
+      : 'Not yet declared';
+
+  const interaction = await ai.interactions.create({
+    model: AI_CONFIG.geminiLightModel,
+    system_instruction: `You are an academic curriculum planner for Duckely.
+Create a concise, practical, personalized Learning Roadmap (4 to 8 milestones) strictly tailored to the student's university module, declared level, objective, and uploaded documents.
+
+RULES:
+- Respond in ${params.language === 'fr' ? 'French' : 'English'}.
+- When uploaded documents exist, base the roadmap structure PRIMARILY on the actual headings/topics inside those documents and list matching filenames in documentRefNames.
+- When NO documents exist (or they don't cover the objective), set sourceBasis="general_curriculum" and explain honestly in sourceLimitationNote that no official syllabus was provided yet. NEVER invent official course codes, professors, or syllabus claims.
+- Adapt milestone depth to declaredLevel and objectiveKind:
+  * Level 1 / foundations: start with genuine prerequisites and core intuition, progressing smoothly to practice and independent validation.
+  * exercises / exam_prep: focus on targeted checks, worked patterns, graduated exercises, and exam-level independent problems.
+  * Level 5 / advanced / diagnose_gaps: skip basic definitions; prioritize hard applications, edge cases, subtle misconceptions, and demanding synthesis problems.
+- Keep milestone titles short (2–6 words) and descriptions clear (1 sentence).`,
+    input: [
+      `Module: ${params.subjectName}`,
+      params.subjectDescription ? `Module description: ${params.subjectDescription}` : '',
+      `Student declared level: ${levelDesc}`,
+      `Learning objective: ${params.objective} (kind: ${params.objectiveKind})`,
+      params.existingCompletedTitles?.length
+        ? `Already verified completed topics (preserve relevance, do not force re-learning): ${params.existingCompletedTitles.join(', ')}`
+        : '',
+      `Uploaded course material:\n${docsBlock}`,
+    ]
+      .filter(Boolean)
+      .join('\n\n'),
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          title: { type: 'string' },
+          summary: { type: 'string' },
+          sourceBasis: { type: 'string', enum: ['course_documents', 'mixed', 'general_curriculum'] },
+          sourceLimitationNote: { type: 'string' },
+          nextRecommendedAction: { type: 'string' },
+          milestones: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                title: { type: 'string' },
+                description: { type: 'string' },
+                prerequisites: { type: 'array', items: { type: 'string' } },
+                documentRefNames: { type: 'array', items: { type: 'string' } },
+              },
+              required: ['title', 'description', 'prerequisites', 'documentRefNames'],
+            },
+          },
+        },
+        required: ['title', 'summary', 'sourceBasis', 'sourceLimitationNote', 'nextRecommendedAction', 'milestones'],
+      },
+    },
+  });
+
+  const parsed = JSON.parse(interaction.output_text?.trim() || '{}');
+  const rawMilestones = Array.isArray(parsed.milestones) ? parsed.milestones : [];
+  const validMilestones = rawMilestones
+    .filter((m: Record<string, unknown>) => m && typeof m.title === 'string' && m.title.trim().length > 0)
+    .slice(0, 10)
+    .map((m: Record<string, unknown>) => ({
+      title: String(m.title).trim().slice(0, 90),
+      description: typeof m.description === 'string' ? m.description.trim().slice(0, 220) : '',
+      prerequisites: Array.isArray(m.prerequisites)
+        ? m.prerequisites.map(String).map((s) => s.trim()).filter(Boolean).slice(0, 4)
+        : [],
+      documentRefNames: Array.isArray(m.documentRefNames)
+        ? m.documentRefNames.map(String).filter((name) => docNames.includes(name)).slice(0, 3)
+        : [],
+    }));
+
+  const validBases = ['course_documents', 'mixed', 'general_curriculum'] as const;
+  return {
+    title: typeof parsed.title === 'string' && parsed.title.trim()
+      ? parsed.title.trim().slice(0, 120)
+      : `${params.subjectName} — Learning Path`,
+    summary: typeof parsed.summary === 'string' ? parsed.summary.trim().slice(0, 280) : '',
+    sourceBasis: hasDocs
+      ? validBases.includes(parsed.sourceBasis)
+        ? parsed.sourceBasis
+        : 'mixed'
+      : 'general_curriculum',
+    sourceLimitationNote:
+      typeof parsed.sourceLimitationNote === 'string'
+        ? parsed.sourceLimitationNote.trim().slice(0, 260)
+        : hasDocs
+          ? ''
+          : 'No uploaded course documents were found yet. This roadmap uses a general structure until you add your files.',
+    nextRecommendedAction:
+      typeof parsed.nextRecommendedAction === 'string' && parsed.nextRecommendedAction.trim()
+        ? parsed.nextRecommendedAction.trim().slice(0, 200)
+        : 'Begin with the first milestone.',
+    milestones:
+      validMilestones.length >= 2
+        ? validMilestones
+        : buildNeutralFallbackMilestones(params.subjectName, params.objectiveKind, docNames).map((m) => ({
+            ...m,
+            documentRefNames: docNames.slice(0, 1),
+          })),
+  };
+}
+
+/**
+ * Generates the real, personalized first tutor message for a brand-new Guided Tutor
+ * session so a session is NEVER opened as an empty chat screen.
+ */
+export async function generateInitialTutorOpeningWithAI(params: {
+  subjectName: string;
+  declaredLevel: number | null;
+  language: string;
+  retrievedChunks: RetrievedChunkResult[];
+  roadmapContext?: string;
+  memoryContext?: string;
+  objectiveMode: 'auto_foundations' | 'ask_objective_existing' | 'ask_objective_advanced';
+}): Promise<{
+  content: string;
+  citations: CitationRef[];
+  knowledgeOrigin: 'documents' | 'mixed' | 'general';
+  stage: LearningStage;
+  hintText: string | null;
+}> {
+  ensureKey();
+  const levelLabel = getDeclaredLevelLabel(params.declaredLevel) || 'Not declared';
+  const sourcesBlock = formatSourcesForPrompt(params.retrievedChunks);
+
+  const modeInstruction =
+    params.objectiveMode === 'auto_foundations'
+      ? `The student selected Level 1/5 ("Starting from zero"). Their objective is ALREADY CLEAR: learn "${params.subjectName}" from the fundamentals.
+DO NOT ask whether they want to start from zero or configure anything.
+IMMEDIATELY start teaching the first genuine prerequisite/foundation concept from the roadmap (referencing [S1] etc. when available), keep it concise and clear, and end with ONE gentle check-for-understanding question.`
+      : params.objectiveMode === 'ask_objective_advanced'
+        ? `The student selected Level 5/5 ("Advanced understanding").
+DO NOT start explaining basic definitions from scratch!
+Briefly acknowledge their advanced starting level in "${params.subjectName}" and warmly ask what they want to tackle right now (for example: exam-level problems, difficult practical exercises, uncovering subtle gaps, or deep revision of a specific topic). Keep it short (3–5 sentences) and natural.`
+        : `The student selected Level ${params.declaredLevel ?? 3}/5 ("${levelLabel}").
+Acknowledge their declared starting level naturally in "${params.subjectName}" without lecturing from zero.
+Ask clearly what they would like to accomplish in this session (e.g., review a chapter, understand a difficult concept, practice exercises, prepare for an exam, or test their knowledge to find weak spots). Keep it short (3–5 sentences) and focused.`;
+
+  const systemInstruction = `You are Duckely AI Tutor opening a new personalized Guided Tutor session for "${params.subjectName}".
+Respond in ${params.language === 'fr' ? 'French' : 'English'}.
+${modeInstruction}
+GROUNDING RULES:
+- Cite [S1], [S2] ONLY if directly supported by the provided course sources block. Never invent citations or course facts.
+- If no course sources are available and you introduce a foundational concept, set knowledgeOrigin="general" and briefly note you can tailor even closer once they upload their course slides/PDFs.`;
+
+  const input = [
+    params.roadmapContext || '',
+    params.memoryContext || '',
+    `RETRIEVED COURSE SOURCES:\n${sourcesBlock}`,
+    'Generate the tutor opening message now.',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const interaction = await ai.interactions.create({
+    model: AI_CONFIG.geminiTutorModel,
+    system_instruction: systemInstruction,
+    input,
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: {
+        type: 'object',
+        properties: {
+          content: { type: 'string' },
+          usedSourceIndices: { type: 'array', items: { type: 'integer' } },
+          knowledgeOrigin: { type: 'string', enum: ['documents', 'mixed', 'general'] },
+          stage: {
+            type: 'string',
+            enum: ['diagnose', 'explain', 'demonstrate', 'question', 'evaluate', 'adapt', 'practice', 'validate'],
+          },
+          hintText: { type: 'string' },
+        },
+        required: ['content', 'usedSourceIndices', 'knowledgeOrigin', 'stage', 'hintText'],
+      },
+    },
+  });
+
+  const raw = JSON.parse(interaction.output_text?.trim() || '{}');
+  const indices: number[] = Array.isArray(raw.usedSourceIndices)
+    ? raw.usedSourceIndices.filter((n: unknown) => typeof n === 'number' && n >= 1 && n <= params.retrievedChunks.length)
+    : [];
+  const citations = Array.from(new Set(indices)).map((idx) => chunkToCitation(params.retrievedChunks[idx - 1]));
+  const validOrigins = ['documents', 'mixed', 'general'] as const;
+  const knowledgeOrigin =
+    citations.length === 0
+      ? 'general'
+      : validOrigins.includes(raw.knowledgeOrigin)
+        ? raw.knowledgeOrigin
+        : 'documents';
+
+  return {
+    content: typeof raw.content === 'string' && raw.content.trim()
+      ? raw.content.trim()
+      : params.objectiveMode === 'auto_foundations'
+        ? `Let's start **${params.subjectName}** step by step from the fundamentals. Tell me briefly what you already recognize about the topic, and we'll jump straight into the first building block.`
+        : `Welcome back to **${params.subjectName}** (starting level: ${params.declaredLevel}/5). What would you like to focus on today — reviewing a chapter, practicing exercises, preparing for an exam, or testing your knowledge?`,
+    citations,
+    knowledgeOrigin,
+    stage: validatePedagogicalAction(raw.stage, params.objectiveMode === 'auto_foundations' ? 'explain' : 'diagnose'),
+    hintText: typeof raw.hintText === 'string' && raw.hintText.trim() ? raw.hintText.trim() : null,
   };
 }
 

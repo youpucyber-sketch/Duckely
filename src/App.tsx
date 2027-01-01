@@ -28,6 +28,7 @@ import {
   type NavTab,
   type WorkspacePayload,
 } from './shared/sampleWorkspace.ts';
+import type { DocumentSection } from './db/schema.ts';
 import { WelcomeView } from './components/WelcomeView.tsx';
 import { OnboardingView } from './components/OnboardingView.tsx';
 import { DashboardView } from './components/DashboardView.tsx';
@@ -57,10 +58,67 @@ export default function App() {
   const [workspace, setWorkspace] = useState<WorkspacePayload>(() =>
     buildSamplePreviewWorkspace(),
   );
-  const [loadingWorkspace, setLoadingWorkspace] = useState(false);
+  const [workspaceInitialized, setWorkspaceInitialized] = useState(false);
+  const [refreshingWorkspace, setRefreshingWorkspace] = useState(false);
   const [activeTab, setActiveTab] = useState<NavTab>('home');
   const [tutorSubjectFocus, setTutorSubjectFocus] = useState<number | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  // User-UID-namespaced My Courses navigation persistence (survives refreshes, actions, tab switches, reloads)
+  const navStorageKey = user ? `duckely-courses-nav:${user.uid}` : 'duckely-courses-nav:demo';
+  const [coursesNav, setCoursesNav] = useState<{
+    subjectId: number | null;
+    unassigned: boolean;
+    section: DocumentSection;
+  }>({ subjectId: null, unassigned: false, section: 'lessons' });
+
+  useEffect(() => {
+    if (!authReady) return;
+    try {
+      const raw = localStorage.getItem(navStorageKey);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        setCoursesNav({
+          subjectId: typeof parsed.subjectId === 'number' ? parsed.subjectId : null,
+          unassigned: Boolean(parsed.unassigned),
+          section: parsed.section === 'exercises' ? 'exercises' : 'lessons',
+        });
+        return;
+      }
+    } catch {
+      // Ignore corrupt storage values
+    }
+    setCoursesNav({ subjectId: null, unassigned: false, section: 'lessons' });
+  }, [authReady, navStorageKey]);
+
+  const updateCoursesNav = useCallback(
+    (next: { subjectId: number | null; unassigned: boolean; section: DocumentSection }) => {
+      setCoursesNav(next);
+      try {
+        localStorage.setItem(navStorageKey, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+    },
+    [navStorageKey],
+  );
+
+  // Reconcile persisted coursesNav only when a referenced module was deleted (never reset valid selections!)
+  useEffect(() => {
+    if (workspace.subjects.length === 0) return;
+    if (coursesNav.unassigned) return;
+    const stillExists =
+      coursesNav.subjectId !== null &&
+      workspace.subjects.some((s) => s.id === coursesNav.subjectId);
+    if (!stillExists && (workspaceInitialized || workspace.isDemoPreview)) {
+      const fallback = {
+        subjectId: workspace.subjects[0].id,
+        unassigned: false,
+        section: coursesNav.section,
+      };
+      setCoursesNav(fallback);
+    }
+  }, [coursesNav.section, coursesNav.subjectId, coursesNav.unassigned, workspace.isDemoPreview, workspace.subjects, workspaceInitialized]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -80,12 +138,13 @@ export default function App() {
 
   const fetchWorkspace = useCallback(async () => {
     if (!auth.currentUser) return;
-    setLoadingWorkspace(true);
+    setRefreshingWorkspace(true);
     try {
       const res = await authFetch('/api/workspace');
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load workspace.');
       setWorkspace(data);
+      setWorkspaceInitialized(true);
       // Automatically show first-time onboarding if user hasn't completed it
       if (data.userProfile && data.userProfile.onboardingCompleted === false) {
         setShowOnboarding(true);
@@ -93,7 +152,7 @@ export default function App() {
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Unable to load workspace.');
     } finally {
-      setLoadingWorkspace(false);
+      setRefreshingWorkspace(false);
     }
   }, []);
 
@@ -157,6 +216,8 @@ export default function App() {
     setPreviewMode(false);
     setShowOnboarding(false);
     setActiveTab('home');
+    setWorkspaceInitialized(false);
+    setCoursesNav({ subjectId: null, unassigned: false, section: 'lessons' });
     setWorkspace(buildSamplePreviewWorkspace());
   };
 
@@ -409,7 +470,7 @@ export default function App() {
         )}
 
         <main className="flex-1 p-5 sm:p-8 max-w-[1440px] w-full mx-auto">
-          {loadingWorkspace && !workspace.isDemoPreview ? (
+          {!workspaceInitialized && !workspace.isDemoPreview ? (
             <div className="py-16 text-center text-sm text-[#64748B]">
               Loading your Duckely workspace…
             </div>
@@ -423,8 +484,15 @@ export default function App() {
           ) : activeTab === 'courses' ? (
             <MyCoursesView
               isDemoPreview={workspace.isDemoPreview}
+              isRefreshing={refreshingWorkspace}
               subjects={workspace.subjects}
               documents={workspace.documents}
+              selectedSubjectId={coursesNav.subjectId}
+              selectedUnassigned={coursesNav.unassigned}
+              selectedSection={coursesNav.section}
+              onSelectModule={(subjectId, unassigned, section) =>
+                updateCoursesNav({ subjectId, unassigned, section })
+              }
               onRefresh={fetchWorkspace}
               onOpenModuleInTutor={(id) => openSubjectInTutor(id)}
               onDemoAddSubject={(s) =>
@@ -450,6 +518,7 @@ export default function App() {
               subjects={workspace.subjects}
               sessions={workspace.sessions}
               learningProfiles={workspace.learningProfiles}
+              roadmaps={workspace.roadmaps}
               initialSubjectId={tutorSubjectFocus}
               onRefresh={fetchWorkspace}
             />

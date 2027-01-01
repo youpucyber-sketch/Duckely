@@ -1,0 +1,1121 @@
+# DUCKELY — DOCUMENT CLASSIFICATION, NAVIGATION & ADAPTIVE AI TUTOR REFINEMENT
+
+## ROLE
+
+Act as a senior full-stack engineer, AI engineer, database architect, and product UX designer.
+
+You are working on the existing Duckely application:
+
+GitHub repository: https://github.com/youpucyber-sketch/Duckely  
+Branch: main
+
+Your mission is to fix the identified functional bugs and implement the new adaptive learning experience described below.
+
+This is an incremental improvement to an existing product, NOT a complete rebuild.
+
+Inspect the CURRENT repository before making changes. Some functionality may already have been partially implemented. Reuse and improve existing code instead of duplicating or replacing it unnecessarily.
+
+Implement the actual backend and frontend changes. Do not deliver only a proposal or a visual mockup.
+
+---
+
+# PART 1 — NON-NEGOTIABLE ENGINEERING RULES
+
+1. Inspect the current source code and database schema before modifying anything.
+2. Preserve existing working features and the existing application architecture.
+3. Do not introduce fake functionality, simulated AI responses, or placeholder data presented as real information.
+4. Do not delete existing student documents, messages, session history, or learning profiles.
+5. Keep all user data isolated by authenticated user.
+6. Keep Gemini calls on the backend.
+7. Validate structured AI outputs before persisting them.
+8. Do not trust an AI-generated conclusion without applying the appropriate server-side validation.
+9. Avoid unnecessary API calls and excessive AI token consumption.
+10. Use database transactions and idempotency where operations may be repeated.
+11. Keep the interface in English.
+12. Preserve Duckely's existing Clear Typography design direction: professional, clean, focused, readable, and restrained.
+13. Do not introduce unnecessary configuration questions for students.
+14. Do not implement or reactivate Moodle authentication. Moodle must remain Coming Soon as previously specified.
+
+**Core product principle:**
+
+Make the product simpler for the student while making its internal intelligence and architecture more reliable.
+
+---
+
+# PART 2 — FIX DOCUMENT CLASSIFICATION: MODULE RELEVANCE MUST BE INDEPENDENT FROM DOCUMENT CATEGORY
+
+## 2.1 Reproduction of the problem
+
+The student uploads:
+
+`chafai 2.pptx`
+
+Destination:
+
+Module: Electromagnétisme  
+Section: Lessons
+
+The extracted document contains explicit evidence:
+
+- Heading: ELECTROMAGNETISME.
+- Maxwell's equations.
+- Electric charges.
+- Electric fields.
+- Magnetic fields.
+- Electrical and magnetic interactions.
+- Electromagnetic applications.
+
+Despite this evidence, Duckely displays:
+
+`Check: Uncertain · Category: unclear`
+
+The student sees a warning even though the document clearly concerns the selected module.
+
+## 2.2 Root cause to inspect
+
+Relevant files include:
+
+- `src/server/jev.ts`
+- `src/utils/jevDecision.ts`
+- `src/utils/documentReview.ts`
+- `src/components/PdfViewerModal.tsx`
+- `src/components/MyCoursesView.tsx`
+- `server.ts`
+
+The current classification logic mixes two independent questions:
+
+1. Does this document belong to the selected academic module?
+2. Is this document a lesson, exercise, mixed document, or another category?
+
+In particular, the current `deriveConservativeOutcome()` can return `uncertain` when `docCategory === 'unclear'` before evaluating module relevance.
+
+This behavior must be corrected.
+
+## 2.3 Separate the two classification dimensions
+
+**Dimension A — Module relevance**
+
+Possible outcomes:
+
+- `relevant`
+- `possible_mismatch`
+- `uncertain`
+- `insufficient_content`
+
+**Dimension B — Academic document category**
+
+Possible outcomes:
+
+- `lesson`
+- `exercise`
+- `mixed`
+- `other`
+- `unclear`
+
+The category must never automatically determine the module relevance.
+
+Example:
+
+Module: Electromagnétisme  
+Document content: Clearly about electromagnetic theory  
+Category: unclear
+
+Correct result:
+
+- Module relevance: `relevant`.
+- Document category: `unclear`.
+- No wrong-module warning.
+- Preserve the student's selected section: Lessons.
+
+The document should remain usable even when Jev cannot confidently decide whether it belongs to Lessons or Exercises.
+
+## 2.4 Improve local evidence analysis
+
+The project already has local evidence signals, including keyword overlap, extracted word count, and filename matching.
+
+Improve their use.
+
+Inspect the entire extracted document when calculating inexpensive local evidence, rather than relying only on a short initial excerpt.
+
+Use:
+
+- Module name.
+- Module code, when available.
+- Module description.
+- Document title.
+- Filename.
+- Extracted headings.
+- Academic terms and subject-specific vocabulary.
+- Representative text from multiple pages.
+- Jev's structured result.
+
+Support French accents, unaccented variants, punctuation, and relevant academic terminology.
+
+For example:
+
+`Électromagnétisme` and `Electromagnetisme` must be normalized appropriately.
+
+Do not rely exclusively on filename matching. Students frequently use generic filenames such as `Cours1.pdf`, `chafai 2.pptx`, and `document-final.pdf`.
+
+Do not let weak keyword overlap override strong contradictory evidence.
+
+When several independent evidence sources support the selected module, a low-confidence document category should not trigger a wrong-module warning.
+
+When there is genuine contradictory evidence, preserve the appropriate uncertainty or mismatch warning.
+
+## 2.5 Category uncertainty must preserve the student's choice
+
+When the selected category is `unclear`:
+
+- Do not automatically move the document.
+- Do not assume the document is an exercise.
+- Do not assume the document is incorrect.
+- Preserve the section selected by the student.
+- Do not create an alarming warning merely because category detection failed.
+
+If useful, allow the document category to remain unknown until additional evidence or a manual decision is available.
+
+## 2.6 Inspect classification parsing and caching
+
+Check the actual OpenRouter Jev 1.16 Decisions API response parsing.
+
+Verify:
+
+- Answer types.
+- Answer casing.
+- Probability interpretation.
+- Missing fields.
+- Unexpected API responses.
+- Fallback behavior.
+
+Do not turn missing or unexpected data into false confidence.
+
+Preserve the existing OpenRouter Decisions API integration and caching.
+
+Introduce a classification-policy version into the cache key when classification rules change. Old cached results produced by incompatible classification logic must not silently be treated as fresh results.
+
+Do not automatically make expensive API calls for every historical document.
+
+Provide a controlled way to re-evaluate documents with outdated classification results.
+
+Keep the original classification diagnostics available for debugging.
+
+## 2.7 Human verification must remain authoritative
+
+Preserve the independent document `reviewState` architecture.
+
+The student's decision must be separate from the original AI diagnosis.
+
+- `accepted`: Student confirms the current placement.
+- `moved`: Student changes the module or section.
+- `pending_review`: Document still requires review.
+
+An accepted document must not display the same old warning again simply because its original AI outcome is `uncertain`.
+
+Reclassification must update the AI diagnosis without silently deleting the student's previous decision.
+
+A genuinely new classification may reopen review when appropriate.
+
+---
+
+# PART 3 — FIX THE MY COURSES NAVIGATION RESET BUG
+
+## 3.1 Reproduction
+
+The student selects a module other than the first module.
+
+Example:
+
+`Conception Orientée Objet`
+
+The student selects:
+
+`Exercises`
+
+The student then uploads a document, accepts a classification, renames a file, moves a document, or performs another operation that triggers `onRefresh()`.
+
+After the operation, Duckely returns to:
+
+`Français 3`
+
+The active section may also return to:
+
+`Lessons`
+
+This happens repeatedly.
+
+## 3.2 Confirmed root cause
+
+Inspect:
+
+- `src/App.tsx`
+- `src/components/MyCoursesView.tsx`
+
+The current `fetchWorkspace()` sets `loadingWorkspace` to true during every workspace refresh.
+
+The main rendering condition temporarily replaces the active application view with a loading screen.
+
+This unmounts `MyCoursesView`.
+
+When the component mounts again, its initial state selects:
+
+`subjects[0]?.id`
+
+and:
+
+`lessons`
+
+Therefore, the student's selection is lost.
+
+## 3.3 Required architecture correction
+
+A background workspace refresh must never unmount the active application view.
+
+Separate:
+
+**Initial workspace loading:**
+
+A blocking loading screen is acceptable when no usable workspace has been loaded yet.
+
+**Background workspace refresh:**
+
+Keep the current application and its components mounted.
+
+Update workspace data in the background.
+
+A small non-blocking loading indicator is acceptable.
+
+Never replace the entire application content during ordinary document operations.
+
+## 3.4 Persist navigation selection
+
+Preserve:
+
+- Active module ID.
+- Active section: `lessons` or `exercises`.
+- Unassigned-files selection.
+
+The selection must survive:
+
+- Document uploads.
+- Document processing.
+- Keep / Accept actions.
+- Reclassification.
+- Document renaming.
+- Document movement.
+- Module editing.
+- Workspace refreshes.
+- Opening and closing the PDF viewer.
+- Navigation to other application tabs and back.
+- Browser reload, where appropriate.
+
+Use an appropriate parent-level state or user-scoped session persistence.
+
+If browser storage is used, namespace it by authenticated user UID.
+
+Do not allow different students to share navigation state.
+
+## 3.5 Selection recovery rules
+
+1. Preserve the selected module if it still exists.
+2. Preserve the selected section.
+3. Never select the first module merely because the workspace refreshed or its data was reordered.
+4. Choose a fallback only when the previously selected module was actually deleted or no longer belongs to the student.
+5. When the student creates a new module, intentionally selecting that newly created module is acceptable.
+6. Preserve the Unassigned files view when selected.
+
+The student must remain in exactly the same module and section after every normal operation.
+
+---
+
+# PART 4 — REDESIGN THE AI TUTOR AS AN ADAPTIVE MODULE-BASED LEARNING SYSTEM
+
+## 4.1 Core experience
+
+The AI Tutor must be module-first.
+
+The student selects a university module.
+
+If the student has not previously declared a level for that module, Duckely asks:
+
+**How would you rate your current level in this module?**
+
+Use a scale from 1 to 5:
+
+1. Starting from zero.
+2. Basic familiarity.
+3. Intermediate understanding.
+4. Good understanding.
+5. Advanced understanding.
+
+The selection must be stored persistently and associated with the student and module.
+
+Do not ask the same question again every time the student returns to that module.
+
+The student can change their declared level manually later.
+
+## 4.2 Declared level must genuinely influence Gemini
+
+The declared level must not be decorative metadata.
+
+Every relevant Guided Tutor operation must receive the student's declared module level.
+
+Verify the complete data flow:
+
+Database → server route → session context → Gemini prompt → tutoring response.
+
+Pass the declared level explicitly to `runTutorTurn()` and all relevant initial tutoring and roadmap-generation operations.
+
+Do not rely solely on a session's unrelated `difficulty` field.
+
+Maintain two distinct concepts:
+
+**Declared level:**
+
+The student's own assessment of their starting knowledge.
+
+**Demonstrated mastery:**
+
+Knowledge actually demonstrated through independent answers, reasoning, and exercises.
+
+Gemini must use declared level to determine teaching pace, starting depth, and scaffolding.
+
+Never automatically overwrite the declared level with an AI estimate.
+
+## 4.3 First tutor response must always exist
+
+There is currently an important UX problem when creating a tutoring session.
+
+The session can be created with an empty message history.
+
+The student enters the conversation screen but sees no tutor message.
+
+This must be fixed.
+
+When a new Guided Tutor session is started:
+
+1. Create the session.
+2. Obtain the saved declared level.
+3. Obtain the student's learning objective or determine the appropriate initial objective.
+4. Retrieve the relevant module information and resources.
+5. Generate the initial roadmap.
+6. Generate the tutor's first personalized message.
+7. Persist that message as a real tutor message in PostgreSQL.
+8. Return the created session, roadmap, and first message to the frontend.
+9. Display the tutor's response immediately.
+
+Never display a fake frontend-only welcome message.
+
+The first tutor response must remain available after refresh and when the student returns later.
+
+Use idempotency or another reliable strategy to avoid duplicate first messages if requests are retried.
+
+---
+
+# PART 5 — INITIAL LEARNING OBJECTIVE DETECTION
+
+The student's declared level should guide the initial interaction.
+
+The tutor must also understand what the student wants to accomplish.
+
+## Level 1 — Starting from zero
+
+The objective is clear:
+
+The student wants to learn the module from the fundamentals.
+
+Do not ask unnecessary questions such as whether they want to start from zero.
+
+Automatically:
+
+- Set the learning objective to starting from zero.
+- Analyze the module and relevant uploaded resources.
+- Create an appropriate learning roadmap.
+- Send the first teaching message.
+- Begin with the genuine prerequisites and foundations.
+
+The tutor must start teaching immediately.
+
+## Levels 2–4 — Existing knowledge
+
+The student already knows some of the material.
+
+The first tutor message should acknowledge the declared level and ask what the student wants to achieve.
+
+Examples:
+
+- Review a specific chapter.
+- Understand difficult concepts.
+- Practise exercises.
+- Prepare for an examination.
+- Test existing knowledge.
+- Identify gaps in understanding.
+
+Do not make the student configure unnecessary technical parameters.
+
+A natural conversational question with suggested actions is preferred.
+
+Once the objective is understood, generate the roadmap and start the session.
+
+## Level 5 — Advanced understanding
+
+Do not automatically explain the module from the beginning.
+
+The tutor should acknowledge the advanced declared level and ask what the student wants to accomplish.
+
+Prioritize:
+
+- Advanced questions.
+- Difficult practical exercises.
+- Exam-level problems.
+- Specific topic revision.
+- Identification of knowledge gaps.
+- Challenging applications.
+
+The roadmap must reflect that advanced objective.
+
+## Objective changes
+
+The student may change their goal during a conversation.
+
+For example:
+
+"I want to stop reviewing theory and focus on exercises."
+
+Duckely must understand the instruction, update the relevant roadmap, preserve completed progress, and adapt the next tutoring action.
+
+Never force the student to restart the entire learning path merely because the objective changed.
+
+---
+
+# PART 6 — THE EIGHT PEDAGOGICAL METHODS MUST BE ADAPTIVE, NOT A FIXED SEQUENCE
+
+The existing eight learning methods are:
+
+1. Diagnose.
+2. Explain.
+3. Demonstrate.
+4. Question.
+5. Evaluate.
+6. Adapt.
+7. Practice.
+8. Validate.
+
+They are useful pedagogical capabilities, but they must NOT be treated as eight mandatory sequential stages.
+
+The current linear implementation risks forcing the student through unnecessary steps.
+
+A good tutor does not repeat information the student already knows.
+
+## Required behavior
+
+Gemini must be allowed to:
+
+- Skip a method.
+- Repeat a method.
+- Combine multiple methods.
+- Reorder methods.
+- Move to a more advanced concept.
+- Return to a prerequisite when necessary.
+- Change the difficulty.
+- Focus on a student's specific request.
+
+### Example 1 — Student already knows a topic
+
+The student says:
+
+"I already understand electric charges. Let's move to electric fields."
+
+The tutor should:
+
+1. Acknowledge the student's self-reported familiarity.
+2. Avoid repeating the basic explanation unnecessarily.
+3. Move to electric fields.
+4. Update the roadmap.
+5. Continue teaching the next relevant concept.
+
+It should not force the student through every earlier method.
+
+### Example 2 — Student demonstrates mastery
+
+The tutor asks a question.
+
+The student gives an independently correct and well-reasoned answer.
+
+The tutor can:
+
+- Evaluate the response.
+- Record the evidence.
+- Skip unnecessary remedial explanation.
+- Increase difficulty.
+- Move to the next relevant roadmap milestone.
+
+### Example 3 — Student has difficulty
+
+If the student gives an incorrect answer:
+
+- Identify the actual misconception.
+- Return to a suitable explanation.
+- Demonstrate the concept differently.
+- Ask a more targeted question.
+- Practice again.
+
+### Important distinction
+
+When a student says they already know something, treat that as self-reported familiarity.
+
+Do not automatically record it as objectively mastered.
+
+Distinguish:
+
+- Already familiar — student-reported.
+- In progress.
+- Demonstrated understanding.
+- Needs review.
+- Mastered — sufficiently supported by actual evidence.
+
+## Backend implementation
+
+Replace rigid stage progression with adaptive pedagogical decision-making.
+
+Inspect:
+
+- `src/utils/mastery.ts`
+- `src/server/gemini.ts`
+- `src/components/TutorWorkspaceView.tsx`
+- `server.ts`
+
+The model may continue returning an `action` or `pedagogicalMethod` field, but the application must not force it to advance through an ordered array.
+
+Use structured output and validate the selected pedagogical action.
+
+Preserve the useful teaching rules:
+
+- Teach one focused concept at a time.
+- Give hints before full solutions when appropriate.
+- Evaluate student reasoning honestly.
+- Never claim understanding merely because an explanation was provided.
+- Use relevant uploaded documents.
+- Cite source passages accurately.
+- Adapt difficulty according to actual evidence.
+
+The eight methods are available teaching tools, not mandatory numbered steps.
+
+Do not confuse the pedagogical methods with the student's Learning Roadmap milestones.
+
+---
+
+# PART 7 — INTRODUCE A VISIBLE LEARNING ROADMAP
+
+This is a major product feature.
+
+Duckely must no longer feel like a normal chatbot that simply replies to messages.
+
+It must behave like an intelligent learning companion that organizes a student's path toward a clear learning objective.
+
+## 7.1 Generate a roadmap for every learning objective
+
+After the tutor understands the student's objective, generate a structured roadmap.
+
+This is mandatory whether the student:
+
+- Starts from zero.
+- Has intermediate knowledge.
+- Wants to practise exercises.
+- Wants to prepare for an examination.
+- Wants to revise a particular topic.
+- Wants to identify missing knowledge.
+
+The roadmap must be tailored to the selected university module, the student's declared level, objective, and available academic resources.
+
+Do not use a fixed generic roadmap for every module.
+
+## 7.2 Roadmap generation requirements
+
+Use Gemini with structured output.
+
+A roadmap should contain:
+
+- Unique roadmap ID.
+- Student ID.
+- Module ID.
+- Learning objective.
+- Roadmap title.
+- Ordered learning milestones.
+- Short descriptions.
+- Prerequisites where appropriate.
+- Relevant course document references when available.
+- Milestone status.
+- Created and updated timestamps.
+- Current milestone.
+
+Possible milestone statuses:
+
+- `upcoming`
+- `in_progress`
+- `completed`
+- `needs_review`
+- `skipped_by_student`
+- `already_familiar`
+
+Only use `completed` or `mastered` where the completion criteria are actually met.
+
+A student declaring that they already know a concept may mark it as familiar or skip it, but this must remain distinguishable from verified mastery.
+
+## 7.3 Roadmap example
+
+For illustration only:
+
+Module: Conception Orientée Objet  
+Objective: Learn from zero.
+
+Possible milestones:
+
+1. Programming foundations.
+2. Introduction to Object-Oriented Programming.
+3. Classes and objects.
+4. Attributes and methods.
+5. Constructors.
+6. Encapsulation.
+7. Inheritance.
+8. Polymorphism.
+9. Practical application.
+10. Final independent assessment.
+
+This is NOT a universal required syllabus.
+
+The actual roadmap must be generated according to the module and the resources available.
+
+If the uploaded material contains a specific course structure, use that structure as the primary reference.
+
+If information is missing, clearly identify the limitation rather than inventing the official syllabus.
+
+## 7.4 Roadmap must be adaptive
+
+The roadmap is a living learning plan.
+
+Gemini must be able to recommend:
+
+- Skipping a milestone.
+- Marking a topic as already familiar.
+- Splitting a complex milestone into smaller topics.
+- Adding a prerequisite.
+- Reordering upcoming milestones.
+- Adding more practice.
+- Revisiting an earlier concept.
+- Moving to an advanced topic.
+
+The backend must validate and persist these changes.
+
+Never delete completed learning evidence because the roadmap structure changes.
+
+If a student changes their objective, preserve completed progress where relevant and update only the necessary parts.
+
+## 7.5 Progress calculation
+
+Display progress based on actual roadmap milestones.
+
+Do not calculate misleading progress simply from the number of assistant messages.
+
+Use appropriate milestone states and evidence.
+
+A milestone should not become completed merely because Gemini explained it.
+
+Use:
+
+- Student answers.
+- Exercises.
+- Evaluation results.
+- Independent application.
+- Student-confirmed familiarity, clearly distinguished from demonstrated mastery.
+
+---
+
+# PART 8 — REPLACE THE MEMORY INSPECTOR WITH THE LEARNING ROADMAP
+
+## Existing interface
+
+The AI Tutor currently has a right-side inspector with:
+
+- Sources.
+- Memory.
+
+The Memory tab exposes technical concepts such as:
+
+- Declared level.
+- Session summary.
+- Demonstrated mastery.
+- Internal memory layers.
+
+These technical details are not useful as the primary student-facing experience.
+
+## Required interface
+
+Keep:
+
+**Sources**
+
+Replace:
+
+**Memory**
+
+With:
+
+**Learning Roadmap**
+
+The new right-side panel must provide:
+
+- Current objective.
+- Overall roadmap progress.
+- List of milestones.
+- Current milestone.
+- Completed milestones.
+- Upcoming milestones.
+- Topics that need review.
+- Student-skipped or already-familiar topics, when relevant.
+- Next recommended learning action.
+
+Make the roadmap visually clear and easy to scan.
+
+Use status indicators, restrained colors, and readable descriptions.
+
+The student must be able to understand:
+
+- Where am I?
+- What have I already covered?
+- What am I learning now?
+- What comes next?
+- What still needs work?
+
+Do not expose internal JSON summaries, database field names, memory layers, or technical AI implementation details.
+
+## Important: Keep the internal memory
+
+Removing the Memory tab does NOT mean deleting backend memory.
+
+Preserve the existing three-layer learning memory architecture wherever possible:
+
+- Layer 1: Recent messages.
+- Layer 2: Structured session summary.
+- Layer 3: Persistent student learning profile.
+
+This memory must remain available to Gemini across sessions and roadmap transitions.
+
+The student-facing roadmap is not a replacement for the internal learning memory.
+
+The two systems have different purposes:
+
+- Backend memory preserves context and learning evidence.
+- Learning Roadmap communicates the learning strategy and progress to the student.
+
+When a session is automatically rolled over, the tutor must retain both the internal learning memory and the current roadmap context.
+
+---
+
+# PART 9 — KEEP GUIDED TUTOR AND COURSE Q&A DISTINCT
+
+The existing two tutoring modes must remain.
+
+## Guided Tutor
+
+Purpose:
+
+Teach the student and help them achieve actual understanding.
+
+It uses:
+
+- Declared module level.
+- Student learning objective.
+- Learning Roadmap.
+- Existing demonstrated mastery.
+- Relevant course resources.
+- Adaptive pedagogical methods.
+- Conversation memory.
+
+It must provide the structured, personalized teaching experience described above.
+
+## Course Q&A
+
+Purpose:
+
+Answer questions using the student's uploaded academic material.
+
+It should:
+
+- Retrieve relevant document chunks.
+- Answer directly.
+- Cite passages and pages where appropriate.
+- Distinguish course information from additional general knowledge.
+- State limitations when the uploaded resources do not contain the required answer.
+
+It must not force the student through the Guided Tutor's adaptive teaching process.
+
+The student may switch modes where appropriate, without losing the module's learning context.
+
+Do not merge both modes into one behavior.
+
+---
+
+# PART 10 — SESSION MANAGEMENT AND CONTINUITY
+
+Preserve the existing automatic session summarization and rollover architecture.
+
+The existing product target is approximately 20 persisted chat messages in a session.
+
+After rollover:
+
+- The old conversation remains accessible.
+- The structured memory remains available.
+- The roadmap remains associated with the same module and objective.
+- The new session receives the necessary context.
+- The active session changes automatically.
+- The student sees a clear explanation of the transition.
+
+The new session must continue the same learning objective unless the student changes it.
+
+Do not regenerate an entirely new roadmap after every session transition.
+
+Reuse the current roadmap and its progress.
+
+If the student starts a genuinely new learning objective, create or activate an appropriate separate roadmap.
+
+Avoid creating duplicate roadmaps or sessions due to retried requests.
+
+Session history, roadmap history, and learning memory must remain consistent.
+
+---
+
+# PART 11 — DATABASE AND ARCHITECTURE
+
+Inspect the current Drizzle schema before changing it.
+
+Relevant file:
+
+`src/db/schema.ts`
+
+Reuse existing fields where appropriate.
+
+Only introduce additional database fields or tables when necessary.
+
+Possible architecture:
+
+**Learning roadmaps**
+
+A persistent entity associated with:
+
+- User.
+- Module.
+- Learning objective.
+- Related session.
+- Roadmap status.
+- Progress.
+- Milestones.
+
+**Roadmap milestones**
+
+Store:
+
+- Roadmap ID.
+- Position.
+- Title.
+- Description.
+- Prerequisites.
+- Status.
+- Completion evidence or reference.
+- Updated timestamp.
+
+A normalized table design is preferred when it materially improves reliability, queryability, and future roadmap updates.
+
+A JSON representation is acceptable only if it provides a robust, validated, maintainable solution.
+
+Do not create duplicate sources of truth.
+
+Preserve previous roadmap versions or useful history when changing objectives, rather than silently erasing completed learning evidence.
+
+All roadmap data must be scoped to the authenticated student and selected module.
+
+The backend must validate ownership before reading or updating a roadmap.
+
+Implement required database migrations safely and preserve existing records.
+
+---
+
+# PART 12 — TESTING REQUIREMENTS
+
+Do not consider the task completed simply because the application compiles.
+
+Add appropriate unit, integration, and regression tests.
+
+## A. Document classification
+
+Verify:
+
+1. A document explicitly about Electromagnetism is recognized as relevant to the Electromagnetism module.
+2. `docCategory: unclear` does not automatically create a module mismatch.
+3. Unknown category preserves the student's chosen section.
+4. French accents and unaccented terms are handled correctly.
+5. Generic filenames do not cause false mismatches.
+6. Clearly unrelated documents can still trigger warnings.
+7. Insufficient text is distinguished from subject mismatch.
+8. A student-accepted document remains accepted after refresh.
+9. Stale cached classifications do not silently override updated classification rules.
+
+## B. My Courses navigation
+
+Test this complete sequence:
+
+1. Open My Courses.
+2. Select Conception Orientée Objet.
+3. Select Exercises.
+4. Upload a document.
+5. Wait for processing.
+6. Confirm the selected module remains Conception Orientée Objet.
+7. Confirm Exercises remains active.
+8. Accept a classification.
+9. Refresh the workspace.
+10. Verify that the module and section remain selected.
+11. Open and close the PDF viewer.
+12. Verify that selection remains unchanged.
+13. Navigate to another tab and return.
+14. Verify that the last selection is restored.
+
+## C. Declared level
+
+Verify:
+
+- Level is requested only once per module unless manually changed.
+- Level persists after refresh.
+- Level is independent between modules.
+- Level survives logout and login.
+- Correct level is transmitted to Gemini.
+- Gemini does not silently overwrite the declared level.
+- Demonstrated mastery is recorded independently.
+
+## D. Initial tutor response
+
+For every new Guided Tutor session:
+
+- A real first tutor response is generated.
+- It uses the declared level.
+- It considers the objective.
+- It creates or loads the appropriate roadmap.
+- The first message is stored in PostgreSQL.
+- No empty conversation is displayed as a successful session.
+- Retried requests do not create duplicate welcome messages.
+
+Test level 1, level 3, and level 5 separately.
+
+## E. Adaptive pedagogical methods
+
+Verify:
+
+- The tutor can skip known material.
+- The tutor can repeat a concept when necessary.
+- The tutor can jump directly to exercises.
+- The tutor can increase or decrease difficulty.
+- The tutor does not mechanically force all eight methods in order.
+- Incorrect answers can lead back to explanations.
+- Independent correct answers can allow progression.
+- Student-reported familiarity is not confused with verified mastery.
+
+## F. Learning Roadmap
+
+Verify:
+
+- A roadmap is generated for a zero-level learning objective.
+- A roadmap is generated for an advanced revision objective.
+- Roadmap data is persisted.
+- The roadmap appears in the right-side inspector.
+- The Memory inspector is no longer displayed as a student-facing tab.
+- Sources remain available.
+- Milestone progress updates correctly.
+- Skipping a topic preserves the distinction between self-reported familiarity and mastery.
+- Changing objectives updates the roadmap without destroying relevant completed progress.
+- Switching sessions preserves roadmap context.
+- Rollover preserves the roadmap and its progress.
+
+## G. Course Q&A
+
+Verify:
+
+- It remains source-grounded.
+- It returns appropriate citations.
+- It does not force the eight tutoring methods.
+- It does not fabricate course citations.
+- It remains independent from the Guided Tutor workflow.
+
+---
+
+# PART 13 — FINAL ENGINEERING REPORT
+
+After implementation, provide:
+
+## 1. What changed
+
+Summarize the implemented improvements.
+
+## 2. Root causes
+
+Explain precisely why:
+
+- Electromagnetism documents received uncertainty warnings.
+- The My Courses selection returned to the first module.
+- The AI Tutor could open an empty conversation.
+- The pedagogical methods were too rigid.
+- The Memory panel was not useful to the student.
+
+## 3. Files modified
+
+List every modified file and explain its purpose.
+
+## 4. Database changes
+
+List all migrations, new fields, and tables.
+
+Explain exactly how to apply the required database changes.
+
+## 5. Environment variables
+
+List only variables that actually need to be added or changed.
+
+Never ask me to expose API keys.
+
+## 6. Tests
+
+List every test command actually executed and its result.
+
+Do not claim a test passed if it was not executed successfully.
+
+## 7. Remaining limitations
+
+Identify anything that could not be fully implemented or verified.
+
+## 8. Deployment instructions
+
+Tell me exactly what to do in Google AI Studio to deploy the changes safely.
+
+---
+
+# FINAL PRODUCT VISION
+
+Duckely should not behave like an AI chatbot that follows a rigid teaching script.
+
+It should behave like an intelligent personal university tutor.
+
+The tutor understands:
+
+- Which module the student is studying.
+- What the student already knows.
+- What the student wants to achieve.
+- Which documents are available.
+- Which concepts the student has demonstrated.
+- Which topics still need attention.
+- What the next useful learning action should be.
+
+It builds a visible, personalized Learning Roadmap and adapts that plan as the student learns.
+
+The eight pedagogical methods are tools available to the tutor, not mandatory sequential steps.
+
+The student's learning memory remains in the backend, while the Learning Roadmap becomes the clear, useful, student-facing representation of the learning journey.
+
+**Make Duckely a genuine adaptive learning platform, not merely a chatbot with uploaded PDFs.**
